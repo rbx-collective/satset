@@ -1035,4 +1035,46 @@ do
 	)
 end
 
+do
+	-- Vector3F16 bor-range and u32 plus u16 pack matches per-component Types.f16 byte for byte
+	local edgeVecs = {
+		Vector3.new(1.5, -2.25, 3.75),
+		Vector3.new(0.0005, 16384, 1.5),
+		Vector3.new(0, -0, 2 ^ -24),
+		Vector3.new(-(2 ^ -24), 65504, -65504),
+		Vector3.new(70000, -70000, 0 / 0),
+		Vector3.new(math.huge, -math.huge, 2 ^ -14 - 2 ^ -25),
+	}
+	local refBuf = buffer.create(6)
+	local gotBuf = buffer.create(6)
+	for idx, vec in edgeVecs do
+		Types.f16.write(refBuf, 0, vec.X)
+		Types.f16.write(refBuf, 2, vec.Y)
+		Types.f16.write(refBuf, 4, vec.Z)
+		Types.Vector3F16.write(gotBuf, 0, vec)
+		for off = 0, 5 do
+			assert(
+				buffer.readu8(gotBuf, off) == buffer.readu8(refBuf, off),
+				`Vector3F16 scalar byte mismatch at vec {idx} off {off}`
+			)
+		end
+	end
+
+	local v3f16Arr = Types.array(Types.Vector3F16)
+	local arrBuf = buffer.create(v3f16Arr.getSize(edgeVecs))
+	v3f16Arr.write(arrBuf, 0, edgeVecs)
+	for idx, vec in edgeVecs do
+		Types.f16.write(refBuf, 0, vec.X)
+		Types.f16.write(refBuf, 2, vec.Y)
+		Types.f16.write(refBuf, 4, vec.Z)
+		local base = 2 + (idx - 1) * 6
+		for off = 0, 5 do
+			assert(
+				buffer.readu8(arrBuf, base + off) == buffer.readu8(refBuf, off),
+				`Vector3F16 array byte mismatch at vec {idx} off {off}`
+			)
+		end
+	end
+end
+
 print("schema tests passed")
