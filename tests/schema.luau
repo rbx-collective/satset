@@ -457,4 +457,76 @@ do
 	assert(#capped == 2, "Vector3F16 array must cap oversized count header to available bytes")
 end
 
+do
+	local layoutBools = { true, false, true, false, false, false, false, true, true }
+	assert(boolArray.getSize(layoutBools) == 4, "bool array wire size mismatch")
+	local layoutBuf = buffer.create(4)
+	boolArray.write(layoutBuf, 0, layoutBools)
+	assert(buffer.readu16(layoutBuf, 0) == 9, "bool array count header mismatch")
+	assert(buffer.readu8(layoutBuf, 2) == 0x85, "bool array first byte LSB layout mismatch")
+	assert(buffer.readu8(layoutBuf, 3) == 0x01, "bool array tail byte layout mismatch")
+	local layoutOut = boolArray.read(layoutBuf, 0)
+	assert(#layoutOut == 9, "bool array layout decoded length mismatch")
+	for i = 1, #layoutBools do
+		assert(layoutOut[i] == layoutBools[i], `bool array layout index {i} mismatch`)
+	end
+
+	for _, n in { 0, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1000 } do
+		local src = table.create(n)
+		for i = 1, n do
+			src[i] = ((i * 7 + 3) % 5) < 2
+		end
+		local expectedSize = 2 + math.floor((n + 7) / 8)
+		assert(boolArray.getSize(src) == expectedSize, `bool array getSize mismatch for length {n}`)
+		local out = roundtrip(boolArray, src)
+		assert(#out == n, `bool array decoded length mismatch for length {n}`)
+		for i = 1, n do
+			assert(out[i] == src[i], `bool array mismatch at length {n} index {i}`)
+		end
+	end
+
+	for _, n in { 16, 19 } do
+		local allFalse = table.create(n, false)
+		local allTrue = table.create(n, true)
+		local bufFalse = buffer.create(boolArray.getSize(allFalse))
+		local bufTrue = buffer.create(boolArray.getSize(allTrue))
+		boolArray.write(bufFalse, 0, allFalse)
+		boolArray.write(bufTrue, 0, allTrue)
+		local byteCount = math.floor((n + 7) / 8)
+		for off = 0, byteCount - 1 do
+			assert(buffer.readu8(bufFalse, 2 + off) == 0x00, `bool array all-false byte {off} mismatch`)
+			local expectedTrue = if off < n // 8 then 0xFF else 0x07
+			assert(buffer.readu8(bufTrue, 2 + off) == expectedTrue, `bool array all-true byte {off} mismatch`)
+		end
+		local outFalse = boolArray.read(bufFalse, 0)
+		local outTrue = boolArray.read(bufTrue, 0)
+		assert(#outFalse == n and #outTrue == n, `bool array uniform length mismatch for length {n}`)
+		for i = 1, n do
+			assert(outFalse[i] == false and outTrue[i] == true, `bool array uniform element mismatch at {i}`)
+		end
+	end
+
+	local offsetSrc = table.create(19)
+	for i = 1, 19 do
+		offsetSrc[i] = (i % 3) == 1
+	end
+	local offsetBuf = buffer.create(5 + boolArray.getSize(offsetSrc))
+	boolArray.write(offsetBuf, 5, offsetSrc)
+	local offsetOut = boolArray.read(offsetBuf, 5)
+	assert(#offsetOut == 19, "bool array non-zero cursor length mismatch")
+	for i = 1, 19 do
+		assert(offsetOut[i] == offsetSrc[i], `bool array non-zero cursor index {i} mismatch`)
+	end
+
+	local cappedBuf = buffer.create(4)
+	buffer.writeu16(cappedBuf, 0, 0xFFFF)
+	local cappedOut = boolArray.read(cappedBuf, 0)
+	assert(#cappedOut == 16, "bool array must cap oversized count header to available bits")
+
+	local emptyPayloadBuf = buffer.create(2)
+	buffer.writeu16(emptyPayloadBuf, 0, 0xFFFF)
+	local emptyPayloadOut = boolArray.read(emptyPayloadBuf, 0)
+	assert(#emptyPayloadOut == 0, "bool array must cap count header to 0 when no payload bytes remain")
+end
+
 print("schema tests passed")

@@ -808,36 +808,78 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 				local maxPossible = (bufLen - cursor - 2) * 8
 				len = math.min(len, math.max(maxPossible, 0))
 				local arr, pos = table.create(len), cursor + 2
+				local fullEnd = len - (len % 8)
 
-				local byteLen = math.floor((len + 7) / 8)
-				for i = 0, byteLen - 1 do
-					local byte = buffer.readu8(b, pos + i)
-					local startIdx = i * 8 + 1
-					local endIdx = math.min(startIdx + 7, len)
+				for i = 1, fullEnd, 8 do
+					local byte = buffer.readu8(b, pos)
+					arr[i] = bit32.btest(byte, 1)
+					arr[i + 1] = bit32.btest(byte, 2)
+					arr[i + 2] = bit32.btest(byte, 4)
+					arr[i + 3] = bit32.btest(byte, 8)
+					arr[i + 4] = bit32.btest(byte, 16)
+					arr[i + 5] = bit32.btest(byte, 32)
+					arr[i + 6] = bit32.btest(byte, 64)
+					arr[i + 7] = bit32.btest(byte, 128)
+					pos += 1
+				end
 
-					for j = startIdx, endIdx do
-						arr[j] = bit32.band(bit32.rshift(byte, (j - 1) % 8), 1) ~= 0
+				if fullEnd < len then
+					local byte = buffer.readu8(b, pos)
+					local bit = 1
+					for i = fullEnd + 1, len do
+						arr[i] = bit32.btest(byte, bit)
+						bit += bit
 					end
 				end
+
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
 				local len = #value
 				buffer.writeu16(b, cursor, len)
 				local pos = cursor + 2
-				local byteLen = math.floor((len + 7) / 8)
+				local fullEnd = len - (len % 8)
 
-				for i = 0, byteLen - 1 do
+				for i = 1, fullEnd, 8 do
 					local byte = 0
-					local startIdx = i * 8 + 1
-					local endIdx = math.min(startIdx + 7, len)
-
-					for j = startIdx, endIdx do
-						if value[j] then
-							byte = bit32.bor(byte, bit32.lshift(1, (j - 1) % 8))
-						end
+					if value[i] then
+						byte += 1
 					end
-					buffer.writeu8(b, pos + i, byte)
+					if value[i + 1] then
+						byte += 2
+					end
+					if value[i + 2] then
+						byte += 4
+					end
+					if value[i + 3] then
+						byte += 8
+					end
+					if value[i + 4] then
+						byte += 16
+					end
+					if value[i + 5] then
+						byte += 32
+					end
+					if value[i + 6] then
+						byte += 64
+					end
+					if value[i + 7] then
+						byte += 128
+					end
+					buffer.writeu8(b, pos, byte)
+					pos += 1
+				end
+
+				if fullEnd < len then
+					local byte = 0
+					local bit = 1
+					for i = fullEnd + 1, len do
+						if value[i] then
+							byte += bit
+						end
+						bit += bit
+					end
+					buffer.writeu8(b, pos, byte)
 				end
 			end,
 			size = 2,
