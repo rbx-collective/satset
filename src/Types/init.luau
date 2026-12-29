@@ -41,6 +41,11 @@ local hasNativeVector2 = bufferAny.readvectorf32x2 ~= nil
 	and bufferAny.writevectorf32x2 ~= nil
 	and Vector2 ~= nil
 	and type(Vector2.new(0, 0)) == "vector"
+-- vector.create lowers to a native FASTCALL when Roblox Vector3 is a Luau vector
+local hasNativeVectorCtor = vector ~= nil
+	and vector.create ~= nil
+	and Vector3 ~= nil
+	and type(Vector3.new(0, 0, 0)) == "vector"
 
 -- [ Primitives ]
 
@@ -319,48 +324,64 @@ end
 	Provides lower precision than f32 but significantly saves bandwidth.
 	Based on Half-Precision (IEEE 754-2008).
 ]]
+-- shared 12-byte scratch for scalar f16 and writevectorf32x3; safe because pack helpers never yield and Actors isolate module state
+local f32Scratch = buffer.create(12)
+
+-- 64 sign-and-exponent pairs (scale f32, bias f32); exp == 31 stores 0 so NaN and +-Inf decode to 0 without a branch
+local f16Lut = buffer.create(64 * 8)
+for s = 0, 1 do
+	local sgn = if s == 1 then -1 else 1
+	local base = s * 32
+	buffer.writef32(f16Lut, base * 8, sgn * (2 ^ -24))
+	buffer.writef32(f16Lut, base * 8 + 4, 0)
+	for e = 1, 30 do
+		buffer.writef32(f16Lut, (base + e) * 8, sgn * (2 ^ (e - 25)))
+		buffer.writef32(f16Lut, (base + e) * 8 + 4, 1024)
+	end
+	buffer.writef32(f16Lut, (base + 31) * 8, 0)
+	buffer.writef32(f16Lut, (base + 31) * 8 + 4, 0)
+end
+
+local function unpackF16(raw: number): number
+	local idx = bit32.rshift(raw, 10) * 8
+	return (buffer.readf32(f16Lut, idx + 4) + bit32.band(raw, 0x03FF)) * buffer.readf32(f16Lut, idx)
+end
+
+local function packF16Slow(sign: number, absBits: number, value: number): number
+	if absBits >= 0x477FE000 then
+		-- self-subtraction turns NaN and +-Inf into NaN so non-finite inputs collapse to 0
+		if value - value ~= 0 then
+			return 0
+		end
+		return sign + 0x7BFF
+	end
+	if absBits == 0 then
+		return sign
+	end
+	local sub = math.round(math.abs(value) * 16777216)
+	return sign + (if sub >= 1024 then 0x0400 else sub)
+end
+
+local function packF16(value: number): number
+	buffer.writef32(f32Scratch, 0, value)
+	local bits = buffer.readu32(f32Scratch, 0)
+	local sign = bit32.band(bit32.rshift(bits, 16), 0x8000)
+	local absBits = bit32.band(bits, 0x7FFFFFFF)
+	if absBits >= 0x38800000 and absBits < 0x477FE000 then
+		return sign + bit32.rshift(absBits - 0x37FFF000, 13)
+	end
+	if absBits == 0 then
+		return sign
+	end
+	return packF16Slow(sign, absBits, value)
+end
+
 Types.f16 = {
 	read = function(b: buffer, cursor: number)
-		local raw = buffer.readu16(b, cursor)
-		local sign = (bit32.band(raw, 0x8000) ~= 0) and -1 or 1
-		local exp = bit32.rshift(bit32.band(raw, 0x7C00), 10)
-		local frac = bit32.band(raw, 0x03FF)
-		if exp == 0x1F then
-			return (frac == 0) and (sign * math.huge) or 0 -- NaN as 0 for safety
-		elseif exp == 0 then
-			return sign * (2 ^ -14) * (frac / 1024)
-		else
-			return sign * (2 ^ (exp - 15)) * (1 + frac / 1024)
-		end
+		return unpackF16(buffer.readu16(b, cursor))
 	end,
 	write = function(b: buffer, cursor: number, value: number)
-		if value ~= value then
-			buffer.writeu16(b, cursor, 0)
-			return
-		end
-		local sign = 0
-		if value < 0 then
-			sign = 0x8000
-			value = -value
-		end
-		local exp, frac
-		if value > 65504 then
-			exp, frac = 0x1F, 0
-		elseif value <= 2 ^ -24 then
-			exp, frac = 0, 0
-		elseif value < 2 ^ -14 then
-			exp, frac = 0, math.round(value / (2 ^ -24))
-		else
-			local log2 = math.log(value, 2)
-			exp = math.floor(log2)
-			frac = math.round((value / (2 ^ exp) - 1) * 1024)
-			if frac == 1024 then
-				exp += 1
-				frac = 0
-			end
-			exp += 15
-		end
-		buffer.writeu16(b, cursor, bit32.bor(sign, bit32.lshift(exp, 10), frac))
+		buffer.writeu16(b, cursor, packF16(value))
 	end,
 	size = 2,
 	getSize = fixedSize(2),
@@ -371,17 +392,51 @@ Types.f16 = {
 	Vector3F16: 6-byte Vector3 using Float16 for each component.
 ]]
 Types.Vector3F16 = {
-	read = function(b: buffer, cursor: number)
-		local x = Types.f16.read(b, cursor)
-		local y = Types.f16.read(b, cursor + 2)
-		local z = Types.f16.read(b, cursor + 4)
-		return Vector3.new(x, y, z)
-	end,
-	write = function(b: buffer, cursor: number, value: Vector3)
-		Types.f16.write(b, cursor, value.X)
-		Types.f16.write(b, cursor + 2, value.Y)
-		Types.f16.write(b, cursor + 4, value.Z)
-	end,
+	read = if hasNativeVectorCtor
+		then function(b: buffer, cursor: number): Vector3
+			return vector.create(
+				unpackF16(buffer.readu16(b, cursor)),
+				unpackF16(buffer.readu16(b, cursor + 2)),
+				unpackF16(buffer.readu16(b, cursor + 4))
+			) :: any
+		end
+		else function(b: buffer, cursor: number): Vector3
+			return Vector3.new(
+				unpackF16(buffer.readu16(b, cursor)),
+				unpackF16(buffer.readu16(b, cursor + 2)),
+				unpackF16(buffer.readu16(b, cursor + 4))
+			)
+		end,
+	write = if hasNativeVector3
+		then function(b: buffer, cursor: number, value: Vector3)
+			bufferAny.writevectorf32x3(f32Scratch, 0, value)
+			local bx = buffer.readu32(f32Scratch, 0)
+			local by = buffer.readu32(f32Scratch, 4)
+			local bz = buffer.readu32(f32Scratch, 8)
+			local ax = bit32.band(bx, 0x7FFFFFFF)
+			local ay = bit32.band(by, 0x7FFFFFFF)
+			local az = bit32.band(bz, 0x7FFFFFFF)
+			local hx = if ax >= 0x38800000 and ax < 0x477FE000
+				then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+				elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
+				else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, value.X)
+			local hy = if ay >= 0x38800000 and ay < 0x477FE000
+				then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+				elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
+				else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, value.Y)
+			local hz = if az >= 0x38800000 and az < 0x477FE000
+				then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+				elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
+				else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, value.Z)
+			buffer.writeu16(b, cursor, hx)
+			buffer.writeu16(b, cursor + 2, hy)
+			buffer.writeu16(b, cursor + 4, hz)
+		end
+		else function(b: buffer, cursor: number, value: Vector3)
+			buffer.writeu16(b, cursor, packF16(value.X))
+			buffer.writeu16(b, cursor + 2, packF16(value.Y))
+			buffer.writeu16(b, cursor + 4, packF16(value.Z))
+		end,
 	size = 6,
 	getSize = fixedSize(6),
 	isFixed = true,
@@ -656,6 +711,92 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + (#value * 12)
+			end,
+			isFixed = false,
+		}
+	elseif elementType == Types.Vector3F16 then
+		return {
+			read = if hasNativeVectorCtor
+				then function(b: buffer, cursor: number)
+					local bufLen = buffer.len(b)
+					local len = buffer.readu16(b, cursor)
+					-- cap allocation so a forged header cannot request 65535 elements from a tiny buffer
+					local maxPossible = math.floor((bufLen - cursor - 2) / 6)
+					len = math.min(len, math.max(maxPossible, 0))
+					local arr, pos = table.create(len), cursor + 2
+					for i = 1, len do
+						arr[i] = vector.create(
+							unpackF16(buffer.readu16(b, pos)),
+							unpackF16(buffer.readu16(b, pos + 2)),
+							unpackF16(buffer.readu16(b, pos + 4))
+						) :: any
+						pos += 6
+					end
+					return arr
+				end
+				else function(b: buffer, cursor: number)
+					local bufLen = buffer.len(b)
+					local len = buffer.readu16(b, cursor)
+					local maxPossible = math.floor((bufLen - cursor - 2) / 6)
+					len = math.min(len, math.max(maxPossible, 0))
+					local arr, pos = table.create(len), cursor + 2
+					for i = 1, len do
+						arr[i] = Vector3.new(
+							unpackF16(buffer.readu16(b, pos)),
+							unpackF16(buffer.readu16(b, pos + 2)),
+							unpackF16(buffer.readu16(b, pos + 4))
+						)
+						pos += 6
+					end
+					return arr
+				end,
+			write = if hasNativeVector3
+				then function(b: buffer, cursor: number, value: { any })
+					local len = #value
+					buffer.writeu16(b, cursor, len)
+					local pos = cursor + 2
+					for i = 1, len do
+						local val = value[i]
+						bufferAny.writevectorf32x3(f32Scratch, 0, val)
+						local bx = buffer.readu32(f32Scratch, 0)
+						local by = buffer.readu32(f32Scratch, 4)
+						local bz = buffer.readu32(f32Scratch, 8)
+						local ax = bit32.band(bx, 0x7FFFFFFF)
+						local ay = bit32.band(by, 0x7FFFFFFF)
+						local az = bit32.band(bz, 0x7FFFFFFF)
+						local hx = if ax >= 0x38800000 and ax < 0x477FE000
+							then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+							elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, val.X)
+						local hy = if ay >= 0x38800000 and ay < 0x477FE000
+							then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+							elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, val.Y)
+						local hz = if az >= 0x38800000 and az < 0x477FE000
+							then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+							elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, val.Z)
+						buffer.writeu16(b, pos, hx)
+						buffer.writeu16(b, pos + 2, hy)
+						buffer.writeu16(b, pos + 4, hz)
+						pos += 6
+					end
+				end
+				else function(b: buffer, cursor: number, value: { any })
+					local len = #value
+					buffer.writeu16(b, cursor, len)
+					local pos = cursor + 2
+					for i = 1, len do
+						local val = value[i]
+						buffer.writeu16(b, pos, packF16(val.X))
+						buffer.writeu16(b, pos + 2, packF16(val.Y))
+						buffer.writeu16(b, pos + 4, packF16(val.Z))
+						pos += 6
+					end
+				end,
+			size = 2,
+			getSize = function(value: { any })
+				return 2 + (#value * 6)
 			end,
 			isFixed = false,
 		}

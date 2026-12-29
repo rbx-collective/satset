@@ -332,4 +332,129 @@ do
 	)
 end
 
+do
+	local function refDecodeF16(raw: number): number
+		local sign = if bit32.band(raw, 0x8000) ~= 0 then -1 else 1
+		local exp = bit32.rshift(bit32.band(raw, 0x7C00), 10)
+		local frac = bit32.band(raw, 0x03FF)
+		if exp == 0x1F then
+			return 0
+		elseif exp == 0 then
+			return sign * (2 ^ -14) * (frac / 1024)
+		else
+			return sign * (2 ^ (exp - 15)) * (1 + frac / 1024)
+		end
+	end
+
+	local scalarBuf = buffer.create(2)
+	for raw = 0, 65535 do
+		buffer.writeu16(scalarBuf, 0, raw)
+		local got = Types.f16.read(scalarBuf, 0)
+		local expected = refDecodeF16(raw)
+		assert(got == expected, string.format("f16 decode mismatch at 0x%04X", raw))
+		local exp = bit32.band(bit32.rshift(raw, 10), 0x1F)
+		if exp < 31 then
+			Types.f16.write(scalarBuf, 0, got)
+			assert(buffer.readu16(scalarBuf, 0) == raw, string.format("f16 roundtrip mismatch at 0x%04X", raw))
+		end
+	end
+
+	for _, nonFinite in { 0 / 0, math.huge, -math.huge } do
+		Types.f16.write(scalarBuf, 0, nonFinite)
+		assert(buffer.readu16(scalarBuf, 0) == 0, "f16 non-finite must encode to 0")
+		assert(Types.f16.read(scalarBuf, 0) == 0, "f16 non-finite must read as 0")
+	end
+
+	for _, poisoned in { 0x7C00, 0xFC00, 0x7E00, 0xFFFF } do
+		buffer.writeu16(scalarBuf, 0, poisoned)
+		assert(Types.f16.read(scalarBuf, 0) == 0, string.format("f16 poisoned 0x%04X must read as 0", poisoned))
+	end
+
+	local function writeAndReadU16(v: number): number
+		Types.f16.write(scalarBuf, 0, v)
+		return buffer.readu16(scalarBuf, 0)
+	end
+	assert(writeAndReadU16(65504) == 0x7BFF, "f16 +65504 mismatch")
+	assert(writeAndReadU16(-65504) == 0xFBFF, "f16 -65504 mismatch")
+	assert(writeAndReadU16(70000) == 0x7BFF and Types.f16.read(scalarBuf, 0) == 65504, "f16 +overflow must saturate")
+	assert(writeAndReadU16(1e40) == 0x7BFF and Types.f16.read(scalarBuf, 0) == 65504, "f16 +1e40 must saturate")
+	assert(writeAndReadU16(-70000) == 0xFBFF and Types.f16.read(scalarBuf, 0) == -65504, "f16 -overflow must saturate")
+	assert(writeAndReadU16(-1e40) == 0xFBFF and Types.f16.read(scalarBuf, 0) == -65504, "f16 -1e40 must saturate")
+	assert(writeAndReadU16(2 ^ -24) == 0x0001, "f16 min subnormal mismatch")
+	assert(writeAndReadU16(-(2 ^ -24)) == 0x8001, "f16 negative min subnormal mismatch")
+	assert(writeAndReadU16(2 ^ -14 - 2 ^ -25) == 0x0400, "f16 max subnormal round-up mismatch")
+
+	local vecF16Buf = buffer.create(6)
+	Types.Vector3F16.write(vecF16Buf, 0, Vector3.new(-10.5, 0, 20.25))
+	assert(
+		buffer.readu16(vecF16Buf, 0) == writeAndReadU16(-10.5)
+			and buffer.readu16(vecF16Buf, 2) == writeAndReadU16(0)
+			and buffer.readu16(vecF16Buf, 4) == writeAndReadU16(20.25),
+		"Vector3F16 wire layout mismatch"
+	)
+
+	Types.Vector3F16.write(vecF16Buf, 0, Vector3.new(0 / 0, math.huge, -math.huge))
+	local clampedVec = Types.Vector3F16.read(vecF16Buf, 0)
+	assert(
+		clampedVec.X == 0 and clampedVec.Y == 0 and clampedVec.Z == 0,
+		"Vector3F16 must clamp non-finite components to 0"
+	)
+
+	Types.Vector3F16.write(vecF16Buf, 0, Vector3.new(70000, -70000, 1.5))
+	local satVec = Types.Vector3F16.read(vecF16Buf, 0)
+	assert(
+		satVec.X == 65504 and satVec.Y == -65504 and satVec.Z == 1.5,
+		"Vector3F16 must saturate finite overflow to +-65504"
+	)
+
+	buffer.writeu16(vecF16Buf, 0, 0x7C00)
+	buffer.writeu16(vecF16Buf, 2, 0xFC00)
+	buffer.writeu16(vecF16Buf, 4, 0x7E00)
+	local poisonedVec = Types.Vector3F16.read(vecF16Buf, 0)
+	assert(
+		poisonedVec.X == 0 and poisonedVec.Y == 0 and poisonedVec.Z == 0,
+		"Vector3F16 must decode poisoned patterns as 0"
+	)
+
+	local vecF16Array = Types.array(Types.Vector3F16)
+	local samples = {
+		Vector3.new(-10.5, 0, 20.25),
+		Vector3.new(0 / 0, math.huge, -math.huge),
+		Vector3.new(70000, -70000, 2 ^ -24),
+	}
+	local arrBuf = buffer.create(vecF16Array.getSize(samples))
+	vecF16Array.write(arrBuf, 0, samples)
+	assert(buffer.readu16(arrBuf, 0) == 3, "Vector3F16 array count header mismatch")
+	assert(
+		buffer.readu16(arrBuf, 2) == writeAndReadU16(-10.5)
+			and buffer.readu16(arrBuf, 4) == writeAndReadU16(0)
+			and buffer.readu16(arrBuf, 6) == writeAndReadU16(20.25),
+		"Vector3F16 array wire layout mismatch"
+	)
+	local arrOut = vecF16Array.read(arrBuf, 0)
+	assert(#arrOut == 3, "Vector3F16 array decoded length mismatch")
+	assert(arrOut[1].X == -10.5 and arrOut[1].Y == 0 and arrOut[1].Z == 20.25, "Vector3F16 array valid mismatch")
+	assert(arrOut[2].X == 0 and arrOut[2].Y == 0 and arrOut[2].Z == 0, "Vector3F16 array non-finite clamp failed")
+	assert(
+		arrOut[3].X == 65504 and arrOut[3].Y == -65504 and arrOut[3].Z == 2 ^ -24,
+		"Vector3F16 array overflow or subnormal mismatch"
+	)
+
+	local poisonArr = buffer.create(2 + 6)
+	buffer.writeu16(poisonArr, 0, 1)
+	buffer.writeu16(poisonArr, 2, 0x7C00)
+	buffer.writeu16(poisonArr, 4, 0xFC00)
+	buffer.writeu16(poisonArr, 6, 0x7E00)
+	local poisonOut = vecF16Array.read(poisonArr, 0)
+	assert(
+		#poisonOut == 1 and poisonOut[1].X == 0 and poisonOut[1].Y == 0 and poisonOut[1].Z == 0,
+		"Vector3F16 array must decode poisoned patterns as 0"
+	)
+
+	local oversized = buffer.create(2 + 12)
+	buffer.writeu16(oversized, 0, 0xFFFF)
+	local capped = vecF16Array.read(oversized, 0)
+	assert(#capped == 2, "Vector3F16 array must cap oversized count header to available bytes")
+end
+
 print("schema tests passed")
