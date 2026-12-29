@@ -29,6 +29,18 @@ local function fixedSize(size: number)
 end
 
 local sanitizeFloat = Sanitizer.sanitizeFloat
+-- engine 747 buffer vector ops need native Luau `vector` values, not userdata mocks (Issue #42)
+-- keep calls directly on `bufferAny`; aliasing through a nested upvalue drops Luau FASTCALL
+local bufferAny: any = buffer
+local hasNativeVector3 = bufferAny.readvectorf32x3 ~= nil
+	and bufferAny.writevectorf32x3 ~= nil
+	and Vector3 ~= nil
+	and type(Vector3.new(0, 0, 0)) == "vector"
+-- Roblox Vector2 is still a userdata, so x2 stays off until it becomes a native vector
+local hasNativeVector2 = bufferAny.readvectorf32x2 ~= nil
+	and bufferAny.writevectorf32x2 ~= nil
+	and Vector2 ~= nil
+	and type(Vector2.new(0, 0)) == "vector"
 
 -- [ Primitives ]
 
@@ -174,40 +186,85 @@ Types.string16 = {
 
 -- [ Roblox Native Types ]
 
-Types.Vector3 = {
-	read = function(b: buffer, cursor: number)
-		local x = buffer.readf32(b, cursor)
-		local y = buffer.readf32(b, cursor + 4)
-		local z = buffer.readf32(b, cursor + 8)
-		return Vector3.new(
-			if x == x and x ~= math.huge and x ~= -math.huge then x else 0,
-			if y == y and y ~= math.huge and y ~= -math.huge then y else 0,
-			if z == z and z ~= math.huge and z ~= -math.huge then z else 0
-		)
-	end,
-	write = function(b: buffer, cursor: number, value: Vector3)
-		local x, y, z = value.X, value.Y, value.Z
-		buffer.writef32(b, cursor, if x == x and x ~= math.huge and x ~= -math.huge then x else 0)
-		buffer.writef32(b, cursor + 4, if y == y and y ~= math.huge and y ~= -math.huge then y else 0)
-		buffer.writef32(b, cursor + 8, if z == z and z ~= math.huge and z ~= -math.huge then z else 0)
-	end,
-	size = 12,
-	getSize = fixedSize(12),
-	isFixed = true,
-} :: Type<Vector3>
+Types.Vector3 = if hasNativeVector3
+	then {
+		read = function(b: buffer, cursor: number)
+			local v = bufferAny.readvectorf32x3(b, cursor)
+			-- self-subtraction turns NaN and +-Inf into NaN, keeping finite reads allocation-free
+			if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
+				return v
+			end
+			return Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
+		end,
+		write = function(b: buffer, cursor: number, value: Vector3)
+			if (value.X - value.X) + (value.Y - value.Y) + (value.Z - value.Z) == 0 then
+				bufferAny.writevectorf32x3(b, cursor, value)
+			else
+				bufferAny.writevectorf32x3(
+					b,
+					cursor,
+					Vector3.new(sanitizeFloat(value.X), sanitizeFloat(value.Y), sanitizeFloat(value.Z))
+				)
+			end
+		end,
+		size = 12,
+		getSize = fixedSize(12),
+		isFixed = true,
+	} :: Type<Vector3>
+	else {
+		read = function(b: buffer, cursor: number)
+			local x = buffer.readf32(b, cursor)
+			local y = buffer.readf32(b, cursor + 4)
+			local z = buffer.readf32(b, cursor + 8)
+			return Vector3.new(
+				if x == x and x ~= math.huge and x ~= -math.huge then x else 0,
+				if y == y and y ~= math.huge and y ~= -math.huge then y else 0,
+				if z == z and z ~= math.huge and z ~= -math.huge then z else 0
+			)
+		end,
+		write = function(b: buffer, cursor: number, value: Vector3)
+			local x, y, z = value.X, value.Y, value.Z
+			buffer.writef32(b, cursor, if x == x and x ~= math.huge and x ~= -math.huge then x else 0)
+			buffer.writef32(b, cursor + 4, if y == y and y ~= math.huge and y ~= -math.huge then y else 0)
+			buffer.writef32(b, cursor + 8, if z == z and z ~= math.huge and z ~= -math.huge then z else 0)
+		end,
+		size = 12,
+		getSize = fixedSize(12),
+		isFixed = true,
+	} :: Type<Vector3>
 
-Types.Vector2 = {
-	read = function(b: buffer, cursor: number)
-		return Vector2.new(sanitizeFloat(buffer.readf32(b, cursor)), sanitizeFloat(buffer.readf32(b, cursor + 4)))
-	end,
-	write = function(b: buffer, cursor: number, value: Vector2)
-		buffer.writef32(b, cursor, sanitizeFloat(value.X))
-		buffer.writef32(b, cursor + 4, sanitizeFloat(value.Y))
-	end,
-	size = 8,
-	getSize = fixedSize(8),
-	isFixed = true,
-} :: Type<Vector2>
+Types.Vector2 = if hasNativeVector2
+	then {
+		read = function(b: buffer, cursor: number)
+			local v = bufferAny.readvectorf32x2(b, cursor)
+			if (v.X - v.X) + (v.Y - v.Y) == 0 then
+				return v
+			end
+			return Vector2.new(sanitizeFloat(v.X), sanitizeFloat(v.Y))
+		end,
+		write = function(b: buffer, cursor: number, value: Vector2)
+			if (value.X - value.X) + (value.Y - value.Y) == 0 then
+				bufferAny.writevectorf32x2(b, cursor, value)
+			else
+				bufferAny.writevectorf32x2(b, cursor, Vector2.new(sanitizeFloat(value.X), sanitizeFloat(value.Y)))
+			end
+		end,
+		size = 8,
+		getSize = fixedSize(8),
+		isFixed = true,
+	} :: Type<Vector2>
+	else {
+		read = function(b: buffer, cursor: number)
+			return Vector2.new(sanitizeFloat(buffer.readf32(b, cursor)), sanitizeFloat(buffer.readf32(b, cursor + 4)))
+		end,
+		write = function(b: buffer, cursor: number, value: Vector2)
+			buffer.writef32(b, cursor, sanitizeFloat(value.X))
+			buffer.writef32(b, cursor + 4, sanitizeFloat(value.Y))
+		end,
+		size = 8,
+		getSize = fixedSize(8),
+		isFixed = true,
+	} :: Type<Vector2>
 
 Types.Color3 = {
 	read = function(b: buffer, cursor: number)
@@ -518,6 +575,50 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 	-- [ Fast-Path Unrolling for Common Primitives ]
 	-- Eliminates thousands of per-element function call overheads by inlining buffer operations
 	if elementType == Types.Vector3 then
+		if hasNativeVector3 then
+			return {
+				read = function(b: buffer, cursor: number)
+					local bufLen = buffer.len(b)
+					local len = buffer.readu16(b, cursor)
+					local maxPossible = math.floor((bufLen - cursor - 2) / 12)
+					len = math.min(len, math.max(maxPossible, 0))
+					local arr, pos = table.create(len), cursor + 2
+					for i = 1, len do
+						local v = bufferAny.readvectorf32x3(b, pos)
+						if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
+							arr[i] = v
+						else
+							arr[i] = Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
+						end
+						pos += 12
+					end
+					return arr
+				end,
+				write = function(b: buffer, cursor: number, value: { any })
+					local len = #value
+					buffer.writeu16(b, cursor, len)
+					local pos = cursor + 2
+					for i = 1, len do
+						local val = value[i]
+						if (val.X - val.X) + (val.Y - val.Y) + (val.Z - val.Z) == 0 then
+							bufferAny.writevectorf32x3(b, pos, val)
+						else
+							bufferAny.writevectorf32x3(
+								b,
+								pos,
+								Vector3.new(sanitizeFloat(val.X), sanitizeFloat(val.Y), sanitizeFloat(val.Z))
+							)
+						end
+						pos += 12
+					end
+				end,
+				size = 2,
+				getSize = function(value: { any })
+					return 2 + (#value * 12)
+				end,
+				isFixed = false,
+			}
+		end
 		return {
 			read = function(b: buffer, cursor: number)
 				local bufLen = buffer.len(b)
