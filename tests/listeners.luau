@@ -588,6 +588,113 @@ do
 	local nextUnknownVar, bytesUnknownVar = Packet._dispatchRun(201, buffer.create(8), 0, 4, nil, senderObj)
 	assert(nextUnknownVar == nil and bytesUnknownVar == 0, "unknown variable run must abort with 0 bytes")
 
+	-- hoisted dispatchDepth across mid-run Disconnect + listen, reentrancy, truncated fixed run, and NaN consumedBytes
+	local swapLog: { string } = {}
+	local cSwapOld: any
+	local cSwapNew: any
+	cSwapOld = FixedRun:listen(function(d)
+		table.insert(swapLog, "old:" .. d.v)
+		cSwapOld:Disconnect()
+		cSwapNew = FixedRun:listen(function(d2)
+			table.insert(swapLog, "new:" .. d2.v)
+		end)
+	end)
+	Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 1, 2, 3, 4 }), senderObj)
+	assert(
+		#swapLog == 4
+			and swapLog[1] == "old:1"
+			and swapLog[2] == "new:2"
+			and swapLog[3] == "new:3"
+			and swapLog[4] == "new:4",
+		"mid-run Disconnect + listen swap mismatch"
+	)
+	cSwapNew:Disconnect()
+
+	local reentCount = 0
+	local reentDone = false
+	local cReent: any
+	local cReentDisc: any
+	cReent = FixedRun:listen(function()
+		reentCount += 1
+		if not reentDone then
+			reentDone = true
+			cReentDisc:Disconnect()
+			Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 9, 8, 7, 6 }), senderObj)
+		end
+	end)
+	cReentDisc = FixedRun:listen(function()
+		reentCount += 100
+	end)
+	Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 1, 2, 3, 4 }), senderObj)
+	assert(reentCount == 8, `reentrant _dispatchRun count mismatch: got {reentCount}`)
+	cReent:Disconnect()
+
+	local depthReads = 0
+	local CountType: Types.Type<number> = {
+		read = function(b: buffer, cursor: number)
+			depthReads += 1
+			return buffer.readu8(b, cursor)
+		end,
+		write = buffer.writeu8,
+		size = 1,
+		getSize = function()
+			return 1
+		end,
+		isFixed = true,
+	}
+	local CountRun = Packet.definePacket({ name = "CountRun", schema = { v = CountType }, reliable = true })
+	local countRunId = 7
+	local truncFixed = buffer.create(7)
+	buffer.writeu16(truncFixed, 0, 1)
+	buffer.writeu8(truncFixed, 2, 0)
+	buffer.writeu8(truncFixed, 3, countRunId)
+	buffer.writeu8(truncFixed, 4, 4)
+	buffer.writeu8(truncFixed, 5, 11)
+	buffer.writeu8(truncFixed, 6, 22)
+	local truncGot: { number } = {}
+	local cTrunc = CountRun:listen(function(d)
+		table.insert(truncGot, d.v)
+	end)
+	Batcher.resetDebugStats()
+	Packet._dispatch(truncFixed, senderObj)
+	assert(#truncGot == 2 and truncGot[1] == 11 and truncGot[2] == 22, "truncated fixed run delivery mismatch")
+	assert(Batcher.getDebugStats().groupedDecodeBytes == 2, "truncated fixed run groupedDecodeBytes mismatch")
+	cTrunc:Disconnect()
+	local cAfter1 = CountRun:listen(function() end)
+	local cAfter2 = CountRun:listen(function() end)
+	cAfter1:Disconnect()
+	cAfter2:Disconnect()
+	depthReads = 0
+	Packet._dispatch(buildGroupedFixedBatch(countRunId, { 1, 2, 3, 4 }), senderObj)
+	assert(depthReads == 0, `truncated fixed run leaked dispatchDepth (decoded {depthReads} times on dead slots)`)
+
+	local NanVarType: Types.Type<number> = {
+		read = function()
+			return 1
+		end,
+		write = buffer.writeu8,
+		size = 1,
+		getSize = function()
+			return 0 / 0
+		end,
+		isFixed = false,
+	}
+	local NanVarRun = Packet.definePacket({
+		name = "NanVarRun",
+		schema = { v = NanVarType },
+		reliable = true,
+	})
+	local nanVarId = 8
+	local nanSeen = 0
+	local cNan = NanVarRun:listen(function()
+		nanSeen += 1
+	end)
+	Batcher.resetDebugStats()
+	Packet._dispatch(buildGroupedFixedBatch(nanVarId, { 1, 2, 3, 4 }), senderObj)
+	assert(nanSeen == 1, "NaN consumedBytes must stop variable run after first item")
+	assert(Batcher.getDebugStats().groupedDecodeBytes == 0, "NaN consumedBytes must not corrupt groupedDecodeBytes")
+	cNan:Disconnect()
+
 	env.warn = origWarn
 end
 

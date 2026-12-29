@@ -1548,15 +1548,48 @@ end
 
 function Batcher.allocateForServer(packetId: number, size: number, reliable: boolean): (buffer, number)
 	if reliable then
-		local b, offset = allocateInStream(
-			serverReliableStream,
-			packetId,
-			size,
-			RELIABLE_SPLIT_THRESHOLD,
-			true,
-			nil,
-			serverReliableBatches
-		)
+		local stream = serverReliableStream
+		local isFixed = packetFixedSizes[packetId] ~= nil
+		local entrySize = 1 + (if isFixed then 0 else 2) + size
+		local count = stream.count
+		local cursor = stream.cursor
+		if
+			count < RELIABLE_COUNT_MASK
+			and (count == 0 or RELIABLE_SPLIT_THRESHOLD <= 0 or cursor + entrySize <= RELIABLE_SPLIT_THRESHOLD)
+			and cursor + entrySize <= stream.capacity
+		then
+			local b = stream.b
+			buffer.writeu8(b, cursor, packetId)
+			local payloadOffset = cursor + 1
+			if not isFixed then
+				buffer.writeu16(b, payloadOffset, size)
+				payloadOffset += 2
+			end
+			if count == 0 then
+				stream.singleRunPacketId = if packetId > 0 then packetId else -1
+				stream.uniformSize = size
+			else
+				if stream.singleRunPacketId ~= packetId then
+					stream.singleRunPacketId = -1
+				end
+				if stream.uniformSize ~= size then
+					stream.uniformSize = -1
+				end
+			end
+			local compressionProfile = packetCompressionProfiles[packetId]
+			if compressionProfile then
+				if compressionProfile == COMPRESSION_TEXT then
+					stream.textBytes += size
+				elseif compressionProfile == COMPRESSION_BITPACKED then
+					stream.bitpackedBytes += size
+				end
+			end
+			stream.cursor = cursor + entrySize
+			stream.count = count + 1
+			return b, payloadOffset
+		end
+		local b, offset =
+			allocateInStream(stream, packetId, size, RELIABLE_SPLIT_THRESHOLD, true, nil, serverReliableBatches)
 		return b, offset
 	else
 		local b, offset, newSeq = allocateInStream(

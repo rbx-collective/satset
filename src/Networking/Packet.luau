@@ -397,7 +397,34 @@ function Packet._dispatchSingle(
 	return nil
 end
 
--- hoists packet registry lookup and decoder resolution out of the grouped run loop
+-- caller (_dispatchRun) must hold def.dispatchDepth and run cleanup on exit
+local function invokeListeners(listeners: { PacketListener }, errorPrefix: string, data: any, sender: Player?)
+	local count = #listeners
+	if count == 0 then
+		return
+	end
+	if count == 1 then
+		local listener = listeners[1]
+		if listener then
+			local ok, err = protectedCall(listener, data, sender)
+			if not ok then
+				warn(`{errorPrefix}{err}`)
+			end
+		end
+		return
+	end
+	for i = 1, count do
+		local listener = listeners[i]
+		if listener then
+			local ok, err = protectedCall(listener, data, sender)
+			if not ok then
+				warn(`{errorPrefix}{err}`)
+			end
+		end
+	end
+end
+
+-- hoists packet registry lookup, decoder resolution, and dispatchDepth out of the grouped run loop
 function Packet._dispatchRun(
 	packetId: number,
 	b: buffer,
@@ -424,79 +451,163 @@ function Packet._dispatchRun(
 		return nil, 0
 	end
 
-	local compiled = def.compiled
 	local listeners = def.listeners
-	local errorPrefix = def.errorPrefix
-	local tableDecoder = compiled.tableDecoder
-	local decodeSafe = compiled.decodeSafe == true and tableDecoder ~= nil
-
-	local cursor = offset
-	local decodedBytes = 0
-
-	if fixedPayloadLen then
-		if decodeSafe and tableDecoder then
-			for _ = 1, runCount do
-				if cursor + fixedPayloadLen > bufLen then
-					return nil, decodedBytes
-				end
-				local payloadOffset = cursor
-				cursor += fixedPayloadLen
-				decodedBytes += fixedPayloadLen
-				if #listeners > 0 then
-					local decoded = tableDecoder(b, payloadOffset, bufLen)
-					if decoded then
-						CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
-					end
-				end
+	if fixedPayloadLen and #listeners == 0 then
+		local fullEnd = offset + runCount * fixedPayloadLen
+		if fullEnd <= bufLen then
+			return fullEnd, fullEnd - offset
+		end
+		local cursor = offset
+		local decodedBytes = 0
+		for _ = 1, runCount do
+			if cursor + fixedPayloadLen > bufLen then
+				return nil, decodedBytes
 			end
-		elseif tableDecoder then
-			for _ = 1, runCount do
-				if cursor + fixedPayloadLen > bufLen then
-					return nil, decodedBytes
-				end
-				local payloadOffset = cursor
-				cursor += fixedPayloadLen
-				decodedBytes += fixedPayloadLen
-				if #listeners > 0 then
-					local ok, decoded = protectedCall(tableDecoder, b, payloadOffset, bufLen)
-					if ok and decoded then
-						CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
-					end
-				end
-			end
-		else
-			for _ = 1, runCount do
-				if cursor + fixedPayloadLen > bufLen then
-					return nil, decodedBytes
-				end
-				local payloadOffset = cursor
-				cursor += fixedPayloadLen
-				decodedBytes += fixedPayloadLen
-				if #listeners > 0 then
-					local ok, decoded = protectedCall(Serializer.decodeToTable, compiled, b, payloadOffset)
-					if ok and decoded then
-						CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
-					end
-				end
-			end
+			cursor += fixedPayloadLen
+			decodedBytes += fixedPayloadLen
 		end
 		return cursor, decodedBytes
 	end
 
+	local compiled = def.compiled
+	local errorPrefix = def.errorPrefix
+	local tableDecoder = compiled.tableDecoder
+	local decodeSafe = compiled.decodeSafe == true and tableDecoder ~= nil
+
+	local depth = (def.dispatchDepth or 0) + 1
+	def.dispatchDepth = depth
+
+	-- every exit after incrementing dispatchDepth must route through finishRun so cleanup cannot leak
+	local function finishRun(nextCursor: number?, decodedBytes: number): (number?, number)
+		depth -= 1
+		if depth == 0 then
+			def.dispatchDepth = nil
+			if def.pendingCleanup then
+				for i = #listeners, 1, -1 do
+					if not listeners[i] then
+						table.remove(listeners, i)
+					end
+				end
+				def.pendingCleanup = false
+			end
+		else
+			def.dispatchDepth = depth
+		end
+		return nextCursor, decodedBytes
+	end
+
+	if fixedPayloadLen then
+		local fullEnd = offset + runCount * fixedPayloadLen
+		if fullEnd <= bufLen then
+			local cursor = offset
+			if decodeSafe and tableDecoder then
+				for _ = 1, runCount do
+					local payloadOffset = cursor
+					cursor += fixedPayloadLen
+					local count = #listeners
+					if count == 1 then
+						local listener = listeners[1]
+						if listener then
+							local decoded = tableDecoder(b, payloadOffset, bufLen)
+							if decoded then
+								local ok, err = protectedCall(listener, decoded, sender)
+								if not ok then
+									warn(`{errorPrefix}{err}`)
+								end
+							end
+						end
+					elseif count > 1 then
+						local decoded = tableDecoder(b, payloadOffset, bufLen)
+						if decoded then
+							invokeListeners(listeners, errorPrefix, decoded, sender)
+						end
+					end
+				end
+			elseif tableDecoder then
+				for _ = 1, runCount do
+					local payloadOffset = cursor
+					cursor += fixedPayloadLen
+					local count = #listeners
+					if count > 0 and (count > 1 or listeners[1]) then
+						local ok, decoded = protectedCall(tableDecoder, b, payloadOffset, bufLen)
+						if ok and decoded then
+							invokeListeners(listeners, errorPrefix, decoded, sender)
+						end
+					end
+				end
+			else
+				for _ = 1, runCount do
+					local payloadOffset = cursor
+					cursor += fixedPayloadLen
+					local count = #listeners
+					if count > 0 and (count > 1 or listeners[1]) then
+						local ok, decoded = protectedCall(Serializer.decodeToTable, compiled, b, payloadOffset)
+						if ok and decoded then
+							invokeListeners(listeners, errorPrefix, decoded, sender)
+						end
+					end
+				end
+			end
+			return finishRun(fullEnd, fullEnd - offset)
+		end
+
+		local cursor = offset
+		local decodedBytes = 0
+		for _ = 1, runCount do
+			if cursor + fixedPayloadLen > bufLen then
+				return finishRun(nil, decodedBytes)
+			end
+			local payloadOffset = cursor
+			cursor += fixedPayloadLen
+			decodedBytes += fixedPayloadLen
+			local count = #listeners
+			if count > 0 and (count > 1 or listeners[1]) then
+				if decodeSafe and tableDecoder then
+					local decoded = tableDecoder(b, payloadOffset, bufLen)
+					if decoded then
+						invokeListeners(listeners, errorPrefix, decoded, sender)
+					end
+				elseif tableDecoder then
+					local ok, decoded = protectedCall(tableDecoder, b, payloadOffset, bufLen)
+					if ok and decoded then
+						invokeListeners(listeners, errorPrefix, decoded, sender)
+					end
+				else
+					local ok, decoded = protectedCall(Serializer.decodeToTable, compiled, b, payloadOffset)
+					if ok and decoded then
+						invokeListeners(listeners, errorPrefix, decoded, sender)
+					end
+				end
+			end
+		end
+		return finishRun(cursor, decodedBytes)
+	end
+
+	local cursor = offset
+	local decodedBytes = 0
 	if decodeSafe and tableDecoder then
 		for _ = 1, runCount do
 			if cursor >= bufLen then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
 			local decoded, consumedBytes = tableDecoder(b, cursor, bufLen)
 			if not decoded then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
-			if #listeners > 0 then
-				CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
+			local count = #listeners
+			if count == 1 then
+				local listener = listeners[1]
+				if listener then
+					local ok, err = protectedCall(listener, decoded, sender)
+					if not ok then
+						warn(`{errorPrefix}{err}`)
+					end
+				end
+			elseif count > 1 then
+				invokeListeners(listeners, errorPrefix, decoded, sender)
 			end
-			if type(consumedBytes) ~= "number" or consumedBytes <= 0 or cursor + consumedBytes > bufLen then
-				return nil, decodedBytes
+			if type(consumedBytes) ~= "number" or not (consumedBytes > 0 and cursor + consumedBytes <= bufLen) then
+				return finishRun(nil, decodedBytes)
 			end
 			cursor += consumedBytes
 			decodedBytes += consumedBytes
@@ -504,17 +615,26 @@ function Packet._dispatchRun(
 	elseif tableDecoder then
 		for _ = 1, runCount do
 			if cursor >= bufLen then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
 			local ok, decoded, consumedBytes = protectedCall(tableDecoder, b, cursor, bufLen)
 			if not ok or not decoded then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
-			if #listeners > 0 then
-				CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
+			local count = #listeners
+			if count == 1 then
+				local listener = listeners[1]
+				if listener then
+					local ok, err = protectedCall(listener, decoded, sender)
+					if not ok then
+						warn(`{errorPrefix}{err}`)
+					end
+				end
+			elseif count > 1 then
+				invokeListeners(listeners, errorPrefix, decoded, sender)
 			end
-			if type(consumedBytes) ~= "number" or consumedBytes <= 0 or cursor + consumedBytes > bufLen then
-				return nil, decodedBytes
+			if type(consumedBytes) ~= "number" or not (consumedBytes > 0 and cursor + consumedBytes <= bufLen) then
+				return finishRun(nil, decodedBytes)
 			end
 			cursor += consumedBytes
 			decodedBytes += consumedBytes
@@ -522,24 +642,33 @@ function Packet._dispatchRun(
 	else
 		for _ = 1, runCount do
 			if cursor >= bufLen then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
 			local ok, decoded, consumedBytes = protectedCall(Serializer.decodeToTable, compiled, b, cursor)
 			if not ok or not decoded then
-				return nil, decodedBytes
+				return finishRun(nil, decodedBytes)
 			end
-			if #listeners > 0 then
-				CoreConnection.dispatch2(listeners, def, errorPrefix, decoded, sender)
+			local count = #listeners
+			if count == 1 then
+				local listener = listeners[1]
+				if listener then
+					local ok, err = protectedCall(listener, decoded, sender)
+					if not ok then
+						warn(`{errorPrefix}{err}`)
+					end
+				end
+			elseif count > 1 then
+				invokeListeners(listeners, errorPrefix, decoded, sender)
 			end
-			if type(consumedBytes) ~= "number" or consumedBytes <= 0 or cursor + consumedBytes > bufLen then
-				return nil, decodedBytes
+			if type(consumedBytes) ~= "number" or not (consumedBytes > 0 and cursor + consumedBytes <= bufLen) then
+				return finishRun(nil, decodedBytes)
 			end
 			cursor += consumedBytes
 			decodedBytes += consumedBytes
 		end
 	end
 
-	return cursor, decodedBytes
+	return finishRun(cursor, decodedBytes)
 end
 
 --[[

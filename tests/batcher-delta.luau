@@ -922,4 +922,230 @@ do
 	assert(mixCount == 17, `mixed frame 2 count mismatch: got {mixCount}`)
 end
 
+-- Scenario 7 verifies client-side Batcher.allocateForServer fast-path and fallback paths
+do
+	local fs = origRequire("@lune/fs")
+	local luau = origRequire("@lune/luau")
+	local batcherChunk = luau.compile(fs.readFile("src/Core/Batcher.luau"))
+
+	local function makeClientBatcher()
+		local flushCbs: { () -> () } = {}
+		local sent: { buffer } = {}
+		local bridgeMock = {
+			sendToServer = function(_reliable: boolean, payload: buffer)
+				local copy = buffer.create(buffer.len(payload))
+				buffer.copy(copy, 0, payload, 0, buffer.len(payload))
+				table.insert(sent, copy)
+			end,
+			sendToClient = function() end,
+			sendToAllClients = function() end,
+		}
+		local cEnv = table.clone(env)
+		cEnv.game = {
+			GetService = function(_, name: string)
+				if name == "RunService" then
+					return {
+						IsServer = function()
+							return false
+						end,
+						IsClient = function()
+							return true
+						end,
+						PostSimulation = {
+							Connect = function(_, cb)
+								table.insert(flushCbs, cb)
+								return { Disconnect = function() end }
+							end,
+						},
+					}
+				end
+				return env.game.GetService(nil, name)
+			end,
+		}
+		cEnv.script = { Parent = { Bridge = { __module = bridgeMock } } }
+		cEnv.require = function(target: any)
+			if typeof(target) == "table" and target.__module then
+				return target.__module
+			end
+			return origRequire(target)
+		end
+		local cBatcher = luau.load(batcherChunk, { environment = cEnv })()
+		cBatcher.init()
+		return cBatcher, sent, function()
+			for _, cb in flushCbs do
+				cb()
+			end
+		end
+	end
+
+	local FIX_ID = 51
+	local VAR_ID = 52
+	local FIX_LEN = 2
+	Batcher.registerFixedSize(FIX_ID, FIX_LEN)
+
+	-- Fixed single-run fast-path layout and grouped commit
+	do
+		local cb, sent, flushC = makeClientBatcher()
+		cb.registerFixedSize(FIX_ID, FIX_LEN)
+		local p = { name = "s7_fix" }
+		table.insert(currentPlayers, p)
+		local b0, off0 = cb.allocateForServer(FIX_ID, FIX_LEN, true)
+		assert(off0 == 3 and buffer.readu8(b0, 2) == FIX_ID, "fixed allocateForServer header mismatch")
+		buffer.writeu16(b0, off0, 1001)
+		for i = 2, 16 do
+			local b, off = cb.allocateForServer(FIX_ID, FIX_LEN, true)
+			buffer.writeu16(b, off, 1000 + i)
+		end
+		flushC()
+		assert(#sent == 1, "fixed run must flush as one batch")
+		assert(cb.getDebugStats().groupedRuns == 1 and cb.getDebugStats().groupedPackets == 16, "fixed run not grouped")
+		assert(Batcher.decodeClientReliablePayload(p, sent[1]), "fixed run decode rejected")
+		local got: { number } = {}
+		Batcher.processBatch(sent[1], p, function(pid: number, b: buffer, off: number): number?
+			if pid == FIX_ID then
+				table.insert(got, buffer.readu16(b, off))
+				return FIX_LEN
+			end
+			return nil
+		end)
+		assert(#got == 16 and got[1] == 1001 and got[16] == 1016, "fixed run values mismatch")
+	end
+
+	-- Uniform variable run transposes; non-uniform variable run resets uniformSize
+	do
+		local cbUni, sentUni, flushUni = makeClientBatcher()
+		local pUni = { name = "s7_varuni" }
+		table.insert(currentPlayers, pUni)
+		local ROW_LEN = 32
+		for i = 1, 20 do
+			local b, off = cbUni.allocateForServer(VAR_ID, ROW_LEN, true)
+			assert(buffer.readu8(b, off - 3) == VAR_ID and buffer.readu16(b, off - 2) == ROW_LEN, "var header mismatch")
+			buffer.fill(b, off, 65, ROW_LEN)
+			buffer.writeu8(b, off, i)
+		end
+		flushUni()
+		for i = 1, 20 do
+			local b, off = cbUni.allocateForServer(VAR_ID, ROW_LEN, true)
+			buffer.fill(b, off, if i <= 10 then 65 else 66, ROW_LEN)
+			buffer.writeu8(b, off, i)
+		end
+		flushUni()
+		assert(cbUni.getDebugStats().deltaTransposed == 1, "uniform variable run must transpose")
+		assert(Batcher.decodeClientReliablePayload(pUni, sentUni[1]), "var uniform f1 decode rejected")
+		assert(Batcher.decodeClientReliablePayload(pUni, sentUni[2]), "var uniform f2 decode rejected")
+		local firstFill, lastFill, count = 0, 0, 0
+		Batcher.processBatch(sentUni[2], pUni, function(pid: number, b: buffer, off: number): number?
+			assert(pid == VAR_ID, "var uniform unexpected packet id")
+			count += 1
+			if count == 1 then
+				firstFill = buffer.readu8(b, off + 1)
+			elseif count == 20 then
+				lastFill = buffer.readu8(b, off + 1)
+			end
+			return ROW_LEN
+		end)
+		assert(count == 20 and firstFill == 65 and lastFill == 66, "var uniform decoded values mismatch")
+
+		local cbNon, sentNon, flushNon = makeClientBatcher()
+		local pNon = { name = "s7_varnon" }
+		table.insert(currentPlayers, pNon)
+		for i = 1, 20 do
+			local sz = if i == 20 then 30 else 32
+			local b, off = cbNon.allocateForServer(VAR_ID, sz, true)
+			buffer.fill(b, off, 65, sz)
+		end
+		flushNon()
+		for i = 1, 20 do
+			local sz = if i == 20 then 30 else 32
+			local b, off = cbNon.allocateForServer(VAR_ID, sz, true)
+			buffer.fill(b, off, if i <= 10 then 65 else 66, sz)
+		end
+		flushNon()
+		assert(cbNon.getDebugStats().deltaTransposed == 0, "mixed variable sizes must reset uniformSize")
+		assert(Batcher.decodeClientReliablePayload(pNon, sentNon[1]), "var non-uniform f1 decode rejected")
+		assert(Batcher.decodeClientReliablePayload(pNon, sentNon[2]), "var non-uniform f2 decode rejected")
+	end
+
+	-- Mixed packet IDs reset singleRunPacketId and emit ungrouped entries
+	do
+		local cb, sent, flushC = makeClientBatcher()
+		cb.registerFixedSize(FIX_ID, FIX_LEN)
+		local p = { name = "s7_mixed" }
+		table.insert(currentPlayers, p)
+		for i = 1, 4 do
+			local bf, offf = cb.allocateForServer(FIX_ID, FIX_LEN, true)
+			buffer.writeu16(bf, offf, i * 10)
+			local bv, offv = cb.allocateForServer(VAR_ID, 3, true)
+			buffer.writeu8(bv, offv, i)
+			buffer.writeu16(bv, offv + 1, i * 100)
+		end
+		flushC()
+		assert(cb.getDebugStats().groupedRuns == 0, "mixed ids must not group into one run")
+		assert(Batcher.decodeClientReliablePayload(p, sent[1]), "mixed ids decode rejected")
+		local fixGot, varGot = 0, 0
+		Batcher.processBatch(sent[1], p, function(pid: number, _b: buffer, _off: number): number?
+			if pid == FIX_ID then
+				fixGot += 1
+				return FIX_LEN
+			elseif pid == VAR_ID then
+				varGot += 1
+				return 3
+			end
+			return nil
+		end)
+		assert(fixGot == 4 and varGot == 4, `mixed ids count mismatch: fix={fixGot} var={varGot}`)
+	end
+
+	-- Split threshold delegates to allocateInStream and splits across batches
+	do
+		local cb, sent, flushC = makeClientBatcher()
+		cb.registerFixedSize(FIX_ID, FIX_LEN)
+		cb.configure({ reliableThreshold = 14 })
+		local p = { name = "s7_split" }
+		table.insert(currentPlayers, p)
+		for i = 1, 10 do
+			local b, off = cb.allocateForServer(FIX_ID, FIX_LEN, true)
+			buffer.writeu16(b, off, i)
+		end
+		flushC()
+		assert(#sent >= 2, "allocateForServer threshold overflow must split")
+		local got: { number } = {}
+		for _, batch in sent do
+			assert(Batcher.decodeClientReliablePayload(p, batch), "split batch decode rejected")
+			Batcher.processBatch(batch, p, function(pid: number, b: buffer, off: number): number?
+				if pid == FIX_ID then
+					table.insert(got, buffer.readu16(b, off))
+					return FIX_LEN
+				end
+				return nil
+			end)
+		end
+		assert(#got == 10 and got[1] == 1 and got[10] == 10, `split values mismatch: got {#got}`)
+	end
+
+	-- Capacity overflow (>64 KB) delegates to allocateInStream and grows the stream
+	do
+		local cb, sent, flushC = makeClientBatcher()
+		local p = { name = "s7_grow" }
+		table.insert(currentPlayers, p)
+		local BIG = 40000
+		local b1, off1 = cb.allocateForServer(VAR_ID, BIG, true)
+		buffer.fill(b1, off1, 0x33, BIG)
+		buffer.writeu8(b1, off1, 0xA1)
+		local b2, off2 = cb.allocateForServer(VAR_ID, BIG, true)
+		buffer.fill(b2, off2, 0x44, BIG)
+		buffer.writeu8(b2, off2, 0xB2)
+		flushC()
+		assert(cb.getDebugStats().streamGrowths >= 1, "capacity overflow must grow stream")
+		assert(#sent == 1 and Batcher.decodeClientReliablePayload(p, sent[1]), "grown batch decode rejected")
+		local heads: { number } = {}
+		Batcher.processBatch(sent[1], p, function(pid: number, b: buffer, off: number): number?
+			assert(pid == VAR_ID, "grown batch unexpected packet id")
+			table.insert(heads, buffer.readu8(b, off))
+			return BIG
+		end)
+		assert(#heads == 2 and heads[1] == 0xA1 and heads[2] == 0xB2, "grown batch values mismatch")
+	end
+end
+
 print("batcher delta tests pass")
