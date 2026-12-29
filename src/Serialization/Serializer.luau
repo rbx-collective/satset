@@ -3,22 +3,18 @@
 -- This file is part of the Satset networking library and is licensed under MIT License; see LICENSE.txt for details
 -- Serializer moves schema data in and out of buffers.
 
-local Sanitizer = require(script.Parent.Sanitizer)
 local SchemaCompiler = require(script.Parent.SchemaCompiler)
 
 local Serializer = {}
 
-local function decodeFixedToTable(compiled: SchemaCompiler.CompiledSchema, b: buffer, offset: number): { [string]: any }
-	local data = {}
-	for _, field in compiled.fields do
-		data[field.name] = field.type.read(b, offset + field.offset)
-	end
-	return data
-end
-
 function Serializer.calculateSize(compiled: SchemaCompiler.CompiledSchema, data: { [string]: any }): number
 	if compiled.fixedSize then
 		return compiled.fixedSize
+	end
+
+	local sizeCalculator = compiled.sizeCalculator
+	if sizeCalculator then
+		return sizeCalculator(data)
 	end
 
 	local size = 0
@@ -46,11 +42,22 @@ function Serializer.encodeInto(
 		return compiled.fixedSize :: number
 	end
 
+	local dynamicEncoder = compiled.dynamicEncoder
+	if dynamicEncoder then
+		return dynamicEncoder(b, offset, data)
+	end
+
 	local cursor = offset
 	for _, field in compiled.fields do
 		local value = data[field.name]
-		field.type.write(b, cursor, value)
-		cursor += field.type.getSize(value)
+		local fieldType = field.type
+		local writeSpan = fieldType.writeSpan
+		if writeSpan then
+			cursor = writeSpan(b, cursor, value)
+		else
+			fieldType.write(b, cursor, value)
+			cursor += if fieldType.isFixed then fieldType.size else fieldType.getSize(value)
+		end
 	end
 	return cursor - offset
 end
@@ -61,57 +68,58 @@ function Serializer.decodeFrom(
 	offset: number,
 	callback: ((...any) -> ())?
 ): ({ [string]: any }?, number)
+	if not callback then
+		return Serializer.decodeToTable(compiled, b, offset)
+	end
+
 	local bufLen = buffer.len(b)
 
 	if compiled.fixedSize then
-		if offset + compiled.fixedSize > bufLen then
+		if offset < 0 or offset + compiled.fixedSize > bufLen then
 			return nil, 0
 		end
 
-		if callback then
-			local decoder = compiled.decoder
-			if decoder then
-				decoder(b, offset, callback)
-				return nil, compiled.fixedSize
-			end
-
-			local values = table.create(compiled.fieldCount)
-			for i, field in compiled.fields do
-				values[i] = field.type.read(b, offset + field.offset)
-			end
-			callback(table.unpack(values))
+		local decoder = compiled.decoder
+		if decoder then
+			decoder(b, offset, callback)
 			return nil, compiled.fixedSize
 		end
 
-		return decodeFixedToTable(compiled, b, offset), compiled.fixedSize
+		local values = table.create(compiled.fieldCount)
+		for i, field in compiled.fields do
+			values[i] = field.type.read(b, offset + field.offset)
+		end
+		callback(table.unpack(values))
+		return nil, compiled.fixedSize
 	end
 
-	local data = if callback then nil else {}
+	if not (offset >= 0 and offset <= bufLen) then
+		return nil, 0
+	end
+
 	local cursor = offset
-	local decodedValues = if callback then table.create(compiled.fieldCount) else nil
+	local decodedValues = table.create(compiled.fieldCount)
 
 	for i, field in compiled.fields do
-		if not Sanitizer.checkBounds(b, cursor, field.type.size) then
+		local fieldType = field.type
+		if not (cursor >= 0 and cursor + fieldType.size <= bufLen) then
 			return nil, 0
 		end
 
-		local val = field.type.read(b, cursor)
-
-		if callback and decodedValues then
+		local readSpan = fieldType.readSpan
+		if readSpan then
+			local val, nextCursor = readSpan(b, cursor)
 			decodedValues[i] = val
-		elseif data then
-			data[field.name] = val
+			cursor = nextCursor
+		else
+			local val = fieldType.read(b, cursor)
+			decodedValues[i] = val
+			cursor += if fieldType.isFixed then fieldType.size else fieldType.getSize(val)
 		end
-
-		cursor += field.type.getSize(val)
 	end
 
-	if callback and decodedValues then
-		callback(table.unpack(decodedValues))
-		return nil, cursor - offset
-	end
-
-	return data, cursor - offset
+	callback(table.unpack(decodedValues))
+	return nil, cursor - offset
 end
 
 function Serializer.decodeToTable(
@@ -120,26 +128,46 @@ function Serializer.decodeToTable(
 	offset: number
 ): ({ [string]: any }?, number)
 	local bufLen = buffer.len(b)
+	local tableDecoder = compiled.tableDecoder
+	if tableDecoder then
+		return tableDecoder(b, offset, bufLen)
+	end
 
 	if compiled.fixedSize then
-		if offset + compiled.fixedSize > bufLen then
+		if offset < 0 or offset + compiled.fixedSize > bufLen then
 			return nil, 0
 		end
 
-		return decodeFixedToTable(compiled, b, offset), compiled.fixedSize
+		local data = {}
+		for _, field in compiled.fields do
+			data[field.name] = field.type.read(b, offset + field.offset)
+		end
+		return data, compiled.fixedSize
+	end
+
+	if not (offset >= 0 and offset <= bufLen) then
+		return nil, 0
 	end
 
 	local data = {}
 	local cursor = offset
 
 	for _, field in compiled.fields do
-		if not Sanitizer.checkBounds(b, cursor, field.type.size) then
+		local fieldType = field.type
+		if not (cursor >= 0 and cursor + fieldType.size <= bufLen) then
 			return nil, 0
 		end
 
-		local val = field.type.read(b, cursor)
-		data[field.name] = val
-		cursor += field.type.getSize(val)
+		local readSpan = fieldType.readSpan
+		if readSpan then
+			local val, nextCursor = readSpan(b, cursor)
+			data[field.name] = val
+			cursor = nextCursor
+		else
+			local val = fieldType.read(b, cursor)
+			data[field.name] = val
+			cursor += if fieldType.isFixed then fieldType.size else fieldType.getSize(val)
+		end
 	end
 
 	return data, cursor - offset
