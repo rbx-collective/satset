@@ -188,29 +188,29 @@ Types.string16 = {
 
 Types.Vector3 = if hasNativeVector3
 	then {
-		read = function(b: buffer, cursor: number)
-			local v = bufferAny.readvectorf32x3(b, cursor)
-			-- self-subtraction turns NaN and +-Inf into NaN, keeping finite reads allocation-free
-			if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
-				return v
-			end
-			return Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
-		end,
-		write = function(b: buffer, cursor: number, value: Vector3)
-			if (value.X - value.X) + (value.Y - value.Y) + (value.Z - value.Z) == 0 then
-				bufferAny.writevectorf32x3(b, cursor, value)
-			else
-				bufferAny.writevectorf32x3(
-					b,
-					cursor,
-					Vector3.new(sanitizeFloat(value.X), sanitizeFloat(value.Y), sanitizeFloat(value.Z))
-				)
-			end
-		end,
-		size = 12,
-		getSize = fixedSize(12),
-		isFixed = true,
-	} :: Type<Vector3>
+			read = function(b: buffer, cursor: number)
+				local v = bufferAny.readvectorf32x3(b, cursor)
+				-- self-subtraction turns NaN and +-Inf into NaN, keeping finite reads allocation-free
+				if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
+					return v
+				end
+				return Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
+			end,
+			write = function(b: buffer, cursor: number, value: Vector3)
+				if (value.X - value.X) + (value.Y - value.Y) + (value.Z - value.Z) == 0 then
+					bufferAny.writevectorf32x3(b, cursor, value)
+				else
+					bufferAny.writevectorf32x3(
+						b,
+						cursor,
+						Vector3.new(sanitizeFloat(value.X), sanitizeFloat(value.Y), sanitizeFloat(value.Z))
+					)
+				end
+			end,
+			size = 12,
+			getSize = fixedSize(12),
+			isFixed = true,
+		} :: Type<Vector3>
 	else {
 		read = function(b: buffer, cursor: number)
 			local x = buffer.readf32(b, cursor)

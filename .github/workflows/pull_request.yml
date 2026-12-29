@@ -1,10 +1,8 @@
 name: Pull Request
 
 on:
-  # pull_request_target, not pull_request: fork PRs get a read-only
-  # GITHUB_TOKEN under pull_request, so first-interaction and labeler
-  # could not write comments or labels. Neither job checks out or runs
-  # PR code, so the pull_request_target risk does not apply.
+  # pull_request_target so fork PRs get write token for welcome comments and labels
+  # Neither job checks out or runs PR code; requires a repo or org Actions event policy allowing pull_request_target
   pull_request_target:
     types: [opened, reopened]
 
@@ -16,6 +14,7 @@ jobs:
       pull-requests: write
       contents: read
     steps:
+      # Stay on v1 because v3 requires issue_message unconditionally and drops sender filtering in isFirstPullRequest
       - name: First-time Contributor Welcome
         uses: actions/first-interaction@v1
         with:
@@ -35,6 +34,4 @@ jobs:
       contents: read
     steps:
       - name: Auto Labeling
-        uses: actions/labeler@v5
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: actions/labeler@v7

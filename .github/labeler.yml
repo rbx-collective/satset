@@ -11,4 +11,4 @@ performance:
   - head-branch: ['^perf/.*']
 
 chore:
-  - head-branch: ['^chore/.*']
+  - head-branch: ['^chore/.*', '^ci/.*']
