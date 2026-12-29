@@ -445,20 +445,32 @@ Types.Vector3F16 = {
 			local ax = bit32.band(bx, 0x7FFFFFFF)
 			local ay = bit32.band(by, 0x7FFFFFFF)
 			local az = bit32.band(bz, 0x7FFFFFFF)
-			local hx = if ax >= 0x38800000 and ax < 0x477FE000
-				then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
-				elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
-				else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, value.X)
-			local hy = if ay >= 0x38800000 and ay < 0x477FE000
-				then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
-				elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
-				else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, value.Y)
-			local hz = if az >= 0x38800000 and az < 0x477FE000
-				then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
-				elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
-				else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, value.Z)
-			buffer.writeu16(b, cursor, hx)
-			buffer.writeu16(b, cursor + 2, hy)
+			-- unsigned range shift collapses all-normal check into one bit32.bor compare
+			local nx = bit32.band(ax - 0x38800000, 0xFFFFFFFF)
+			local ny = bit32.band(ay - 0x38800000, 0xFFFFFFFF)
+			local nz = bit32.band(az - 0x38800000, 0xFFFFFFFF)
+			local hx: number
+			local hy: number
+			local hz: number
+			if bit32.bor(nx, ny, nz) < 0x0EFFE000 then
+				hx = bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+				hy = bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+				hz = bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+			else
+				hx = if nx < 0x0EFFE000
+					then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+					elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
+					else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, value.X)
+				hy = if ny < 0x0EFFE000
+					then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+					elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
+					else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, value.Y)
+				hz = if nz < 0x0EFFE000
+					then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+					elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
+					else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, value.Z)
+			end
+			buffer.writeu32(b, cursor, bit32.bor(hx, bit32.lshift(hy, 16)))
 			buffer.writeu16(b, cursor + 4, hz)
 		end
 		else function(b: buffer, cursor: number, value: Vector3)
@@ -870,20 +882,31 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 						local ax = bit32.band(bx, 0x7FFFFFFF)
 						local ay = bit32.band(by, 0x7FFFFFFF)
 						local az = bit32.band(bz, 0x7FFFFFFF)
-						local hx = if ax >= 0x38800000 and ax < 0x477FE000
-							then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
-							elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
-							else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, val.X)
-						local hy = if ay >= 0x38800000 and ay < 0x477FE000
-							then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
-							elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
-							else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, val.Y)
-						local hz = if az >= 0x38800000 and az < 0x477FE000
-							then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
-							elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
-							else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, val.Z)
-						buffer.writeu16(b, pos, hx)
-						buffer.writeu16(b, pos + 2, hy)
+						local nx = bit32.band(ax - 0x38800000, 0xFFFFFFFF)
+						local ny = bit32.band(ay - 0x38800000, 0xFFFFFFFF)
+						local nz = bit32.band(az - 0x38800000, 0xFFFFFFFF)
+						local hx: number
+						local hy: number
+						local hz: number
+						if bit32.bor(nx, ny, nz) < 0x0EFFE000 then
+							hx = bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+							hy = bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+							hz = bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+						else
+							hx = if nx < 0x0EFFE000
+								then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+								elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
+								else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, val.X)
+							hy = if ny < 0x0EFFE000
+								then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+								elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
+								else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, val.Y)
+							hz = if nz < 0x0EFFE000
+								then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+								elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
+								else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, val.Z)
+						end
+						buffer.writeu32(b, pos, bit32.bor(hx, bit32.lshift(hy, 16)))
 						buffer.writeu16(b, pos + 4, hz)
 						pos += 6
 					end
