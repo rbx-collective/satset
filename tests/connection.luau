@@ -177,4 +177,97 @@ do
 	assert(state.dispatchDepth == nil and state.pendingCleanup == false, "state fields did not settle after reentrancy")
 end
 
+-- Connection.dispatch2 matches dispatch contracts for the fixed 2-arg path
+do
+	local calls: { any } = {}
+	local state = makeState()
+	Connection.dispatch2({
+		function(a, b)
+			table.insert(calls, { "only", a, b })
+		end,
+	}, state, "[Satset] d2 error: ", "data", "sender")
+	assert(
+		#calls == 1 and calls[1][1] == "only" and calls[1][2] == "data" and calls[1][3] == "sender",
+		"dispatch2 single listener args mismatch"
+	)
+	assert(state.dispatchDepth == nil, "dispatch2 single listener left depth set")
+
+	Connection.dispatch2({}, state, "[Satset] d2 empty: ", "data", "sender")
+	assert(state.dispatchDepth == nil, "dispatch2 empty left depth set")
+
+	local list: { any } = {}
+	local order: { string } = {}
+	local connA: any
+	local connB: any
+	local function first(a, b)
+		assert(a == 1 and b == 2, "dispatch2 multi listener args mismatch")
+		table.insert(order, "A")
+		connA:Disconnect()
+		connB:Disconnect()
+	end
+	local function second()
+		table.insert(order, "B")
+	end
+	local function third()
+		table.insert(order, "C")
+	end
+	table.insert(list, first)
+	table.insert(list, second)
+	table.insert(list, third)
+	connA = Connection.create(list, first, state)
+	connB = Connection.create(list, second, state)
+	Connection.dispatch2(list, state, "[Satset] d2 error: ", 1, 2)
+	assert(#order == 2 and order[1] == "A" and order[2] == "C", "dispatch2 disconnect order mismatch")
+	assert(#list == 1 and list[1] == third, "dispatch2 deferred cleanup failed")
+
+	resetWarns()
+	local ran = 0
+	Connection.dispatch2({
+		function()
+			error("d2-boom")
+		end,
+		function()
+			ran += 1
+		end,
+	}, state, "[Satset] Packet 'Silver' listener error: ", "p", "s")
+	assert(ran == 1, "dispatch2 healthy listener did not run after error")
+	assert(state.dispatchDepth == nil, "dispatch2 error left depth set")
+	assert(
+		#warns == 1
+			and warns[1]:find("[Satset] Packet 'Silver' listener error: ", 1, true) == 1
+			and warns[1]:find("d2-boom", 1, true) ~= nil,
+		"dispatch2 error warn format mismatch"
+	)
+
+	local rList: { any } = {}
+	local rOrder: { string } = {}
+	local nested = false
+	local rC: any
+	local function rA()
+		table.insert(rOrder, "A")
+		if not nested then
+			nested = true
+			table.insert(rList, rC)
+			local cC = Connection.create(rList, rC, state)
+			cC:Disconnect()
+			Connection.dispatch2(rList, state, "[Satset] d2 re: ", "x", "y")
+			assert(#rList == 3 and rList[3] == false, "dispatch2 deferred slot removed inside nested call")
+		end
+	end
+	local function rB()
+		table.insert(rOrder, "B")
+	end
+	rC = function()
+		table.insert(rOrder, "C")
+	end
+	table.insert(rList, rA)
+	table.insert(rList, rB)
+	Connection.dispatch2(rList, state, "[Satset] d2 re: ", "x", "y")
+	assert(
+		#rOrder == 4 and rOrder[1] == "A" and rOrder[2] == "A" and rOrder[3] == "B" and rOrder[4] == "B",
+		"dispatch2 reentrant order mismatch"
+	)
+	assert(#rList == 2 and state.dispatchDepth == nil and state.pendingCleanup == false, "dispatch2 reentrant cleanup")
+end
+
 print("connection dispatch tests passed")

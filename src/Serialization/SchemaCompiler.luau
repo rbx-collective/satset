@@ -25,6 +25,7 @@ export type CompiledSchema = {
 	tableDecoder: ((b: buffer, offset: number, bufLen: number) -> ({ [string]: any }?, number))?,
 	dynamicEncoder: ((b: buffer, offset: number, data: { [string]: any }) -> number)?,
 	sizeCalculator: ((data: { [string]: any }) -> number)?,
+	decodeSafe: boolean?, -- true only when every field uses a built-in bounds-checked non-throwing type
 }
 
 -- ordered by frequency in mixed schemas so hot branches run first under native codegen
@@ -43,6 +44,25 @@ local OP_STRING16 = 11
 local SchemaCompiler = {}
 
 -- [ Private ]
+
+-- arrays, maps, optionals, structs, and custom types stay false so Packet keeps pcall around them
+local function isDecodeSafeType(typeInfo: Types.Type<any>): boolean
+	return typeInfo == Types.u8
+		or typeInfo == Types.u16
+		or typeInfo == Types.u32
+		or typeInfo == Types.i8
+		or typeInfo == Types.i16
+		or typeInfo == Types.i32
+		or typeInfo == Types.bool
+		or typeInfo == Types.u4
+		or typeInfo == Types.f16
+		or typeInfo == Types.f32
+		or typeInfo == Types.f64
+		or typeInfo == Types.string8
+		or typeInfo == Types.string16
+		or typeInfo == Types.Vector3F16
+		or typeInfo == Types.Vector3
+end
 
 local function classifyOp(typeInfo: Types.Type<any>): number
 	if typeInfo == Types.u8 then
@@ -169,7 +189,7 @@ local function buildFixedTableDecoder(
 
 	if count == 0 then
 		return function(_: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-			if offset < 0 or offset > bufLen then
+			if not (offset >= 0 and offset <= bufLen) then
 				return nil, 0
 			end
 			return {}, 0
@@ -180,14 +200,14 @@ local function buildFixedTableDecoder(
 		-- SingleValue hot path uses direct buffer.readu8 so codegen emits FASTCALL2
 		if f1.type == Types.u8 then
 			return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-				if offset < 0 or offset + 1 > bufLen then
+				if not (offset >= 0 and offset + 1 <= bufLen) then
 					return nil, 0
 				end
 				return { [name1] = buffer.readu8(b, offset) }, 1
 			end
 		end
 		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-			if offset < 0 or offset + totalFixed > bufLen then
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
 				return nil, 0
 			end
 			return { [name1] = read1(b, offset) }, totalFixed
@@ -197,7 +217,7 @@ local function buildFixedTableDecoder(
 		local name1, read1 = f1.name, f1.type.read
 		local name2, read2, off2 = f2.name, f2.type.read, f2.offset
 		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-			if offset < 0 or offset + totalFixed > bufLen then
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
 				return nil, 0
 			end
 			return { [name1] = read1(b, offset), [name2] = read2(b, offset + off2) }, totalFixed
@@ -208,7 +228,7 @@ local function buildFixedTableDecoder(
 		local name2, read2, off2 = f2.name, f2.type.read, f2.offset
 		local name3, read3, off3 = f3.name, f3.type.read, f3.offset
 		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-			if offset < 0 or offset + totalFixed > bufLen then
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
 				return nil, 0
 			end
 			return {
@@ -233,7 +253,7 @@ local function buildFixedTableDecoder(
 	end
 
 	return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
-		if offset < 0 or offset + totalFixed > bufLen then
+		if not (offset >= 0 and offset + totalFixed <= bufLen) then
 			return nil, 0
 		end
 		local data = table.clone(template)
@@ -659,6 +679,7 @@ end
 function SchemaCompiler.compile(schema: { [string]: Types.Type<any> }): CompiledSchema
 	local fields: { FieldDef } = {}
 	local isFixedSize = true
+	local decodeSafe = true
 	local totalFixed = 0
 	local compressionProfile: Types.CompressionProfile? = nil
 
@@ -680,6 +701,10 @@ function SchemaCompiler.compile(schema: { [string]: Types.Type<any> }): Compiled
 
 	for i, field in fields do
 		field.index = i - 1
+
+		if not isDecodeSafeType(field.type) then
+			decodeSafe = false
+		end
 
 		local fieldProfile: Types.CompressionProfile = "general"
 		if field.type.compressionProfile ~= nil then
@@ -730,6 +755,7 @@ function SchemaCompiler.compile(schema: { [string]: Types.Type<any> }): Compiled
 		tableDecoder = tableDecoder,
 		dynamicEncoder = dynamicEncoder,
 		sizeCalculator = sizeCalculator,
+		decodeSafe = decodeSafe,
 	}
 end
 

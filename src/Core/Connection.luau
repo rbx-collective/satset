@@ -1,3 +1,5 @@
+--!native
+--!optimize 2
 -- This file is part of the Satset networking library and is licensed under MIT License; see LICENSE.txt for details
 -- Connection owns listener disconnect handles with deferred cleanup.
 
@@ -58,6 +60,53 @@ function Connection.dispatch(list: { any }, state: DispatchState, errorPrefix: s
 			local success, err = pcall(listener, ...)
 			if not success then
 				warn(`{errorPrefix}{err}`)
+			end
+		end
+	end
+
+	depth -= 1
+
+	if depth == 0 then
+		state.dispatchDepth = nil
+		if state.pendingCleanup then
+			for i = #list, 1, -1 do
+				if not list[i] then
+					table.remove(list, i)
+				end
+			end
+			state.pendingCleanup = false
+		end
+	else
+		state.dispatchDepth = depth
+	end
+end
+
+-- fixed 2-arg path skips vararg packing on Packet listener dispatch
+function Connection.dispatch2(list: { any }, state: DispatchState, errorPrefix: string, arg1: any, arg2: any)
+	local count = #list
+	if count == 0 then
+		return
+	end
+
+	local depth = (state.dispatchDepth or 0) + 1
+	state.dispatchDepth = depth
+
+	if count == 1 then
+		local listener = list[1]
+		if listener then
+			local success, err = pcall(listener, arg1, arg2)
+			if not success then
+				warn(`{errorPrefix}{err}`)
+			end
+		end
+	else
+		for i = 1, count do
+			local listener = list[i]
+			if listener then
+				local success, err = pcall(listener, arg1, arg2)
+				if not success then
+					warn(`{errorPrefix}{err}`)
+				end
 			end
 		end
 	end

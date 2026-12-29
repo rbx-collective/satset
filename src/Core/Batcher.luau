@@ -42,10 +42,13 @@ local TRANSPOSE_MIN_ZERO_RATIO = 0.25
 
 type Stream = {
 	b: buffer,
+	capacity: number,
 	cursor: number,
 	count: number,
 	textBytes: number,
 	bitpackedBytes: number,
+	singleRunPacketId: number, -- 0 = empty, >0 = single reliable id, -1 = mixed ids
+	uniformSize: number, -- -1 = mixed sizes, >=0 = common payload size
 }
 
 type DeltaEntry = {
@@ -63,10 +66,13 @@ type TransposeShape = {
 local function newStream(cursor: number): Stream
 	return {
 		b = buffer.create(INITIAL_WORKING_SIZE),
+		capacity = INITIAL_WORKING_SIZE,
 		cursor = cursor,
 		count = 0,
 		textBytes = 0,
 		bitpackedBytes = 0,
+		singleRunPacketId = 0,
+		uniformSize = -1,
 	}
 end
 
@@ -212,6 +218,7 @@ local debugStats: DebugStats = freshDebugStats()
 local debugGcEnabled = false
 
 local Batcher = {}
+Batcher._debugGcEnabled = false
 
 function Batcher.registerFixedSize(id: number, size: number)
 	packetFixedSizes[id] = size
@@ -223,7 +230,7 @@ function Batcher.registerCompressionProfile(id: number, profile: string)
 	elseif profile == "bitpacked" then
 		packetCompressionProfiles[id] = COMPRESSION_BITPACKED
 	else
-		packetCompressionProfiles[id] = COMPRESSION_GENERAL
+		packetCompressionProfiles[id] = nil
 	end
 end
 
@@ -282,6 +289,7 @@ end
 
 function Batcher.setDebugGcEnabled(enabled: boolean)
 	debugGcEnabled = enabled
+	Batcher._debugGcEnabled = enabled
 end
 
 function Batcher.beginDebugGc(): number?
@@ -914,43 +922,63 @@ local function reliableGroupHeaderSize(runCount: number): number
 		else RELIABLE_LONG_GROUP_HEADER_SIZE
 end
 
--- Any stream that compacts into one same-id uniform-width run can transpose:
--- the layout only depends on the run header, which the receiver parses from
--- the stored bytes too.
-local function measureTransposeShape(stream: Stream): TransposeShape?
-	local packetId, runCount, runEnd, _, normalHeaderBytes = measureReliableRun(stream.b, 2, stream.cursor)
-	if
-		not packetId
-		or runCount < TRANSPOSE_MIN_ROWS
-		or runEnd ~= stream.cursor
-		or normalHeaderBytes <= reliableGroupHeaderSize(runCount)
-	then
-		return nil
+local function writeSingleRunCompacted(src: buffer, out: buffer, packetId: number, runCount: number, fixedLen: number?)
+	writeReliableHeader(out, 1, 0)
+	buffer.writeu8(out, 2, RELIABLE_RUN_MARKER)
+	local dst: number
+	if runCount <= RELIABLE_SHORT_RUN_MAX then
+		buffer.writeu8(out, 3, packetId)
+		buffer.writeu8(out, 4, runCount)
+		dst = 5
+	else
+		buffer.writeu8(out, 3, RELIABLE_LONG_RUN_MARKER)
+		buffer.writeu8(out, 4, packetId)
+		buffer.writeu16(out, 5, runCount)
+		dst = 7
 	end
 
-	local cursor = 2
-	local width: number? = nil
-	while cursor < runEnd do
-		local parsedPacketId, _, payloadLen, nextCursor, _ = readReliableEntry(stream.b, cursor, runEnd)
-		if not parsedPacketId or parsedPacketId ~= packetId then
-			return nil
+	if fixedLen ~= nil then
+		if fixedLen == 1 then
+			local srcPos = 3
+			for _ = 1, runCount do
+				buffer.writeu8(out, dst, buffer.readu8(src, srcPos))
+				dst += 1
+				srcPos += 2
+			end
+		elseif fixedLen == 2 then
+			local srcPos = 3
+			for _ = 1, runCount do
+				buffer.writeu16(out, dst, buffer.readu16(src, srcPos))
+				dst += 2
+				srcPos += 3
+			end
+		elseif fixedLen == 4 then
+			local srcPos = 3
+			for _ = 1, runCount do
+				buffer.writeu32(out, dst, buffer.readu32(src, srcPos))
+				dst += 4
+				srcPos += 5
+			end
+		elseif fixedLen > 0 then
+			local srcPos = 3
+			local stride = 1 + fixedLen
+			for _ = 1, runCount do
+				buffer.copy(out, dst, src, srcPos, fixedLen)
+				dst += fixedLen
+				srcPos += stride
+			end
 		end
-		if width and payloadLen ~= width then
-			return nil
+	else
+		local srcPos = 2
+		for _ = 1, runCount do
+			local len = buffer.readu16(src, srcPos + 1)
+			if len > 0 then
+				buffer.copy(out, dst, src, srcPos + 3, len)
+				dst += len
+			end
+			srcPos += 3 + len
 		end
-		width = payloadLen
-		cursor = nextCursor
 	end
-
-	if not width or width <= 0 then
-		return nil
-	end
-
-	return {
-		offset = 2 + reliableGroupHeaderSize(runCount),
-		width = width,
-		rows = runCount,
-	}
 end
 
 local function measureReliableCompaction(stream: Stream)
@@ -1065,10 +1093,42 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 	local groupedHeaderBytesSaved = 0
 	local ungroupedPackets = 0
 	local compressionProfile = COMPRESSION_GENERAL
+	local singleRunId = stream.singleRunPacketId
+	local singleRunFixedLen: number? = nil
+	local singleRunGrouped = false
+	local transposeShape: TransposeShape? = nil
 
 	if reliable then
-		itemCount, exactSize, groupedRuns, groupedPackets, groupedHeaderBytesSaved, ungroupedPackets =
-			measureReliableCompaction(stream)
+		if singleRunId > 0 then
+			local runCount = stream.count
+			singleRunFixedLen = packetFixedSizes[singleRunId]
+			local normalHeaderBytes = runCount * (if singleRunFixedLen then 1 else 3)
+			local payloadBytes = (stream.cursor - 2) - normalHeaderBytes
+			local groupHeaderBytes = reliableGroupHeaderSize(runCount)
+			if normalHeaderBytes > groupHeaderBytes then
+				itemCount = 1
+				exactSize = 2 + groupHeaderBytes + payloadBytes
+				groupedRuns = 1
+				groupedPackets = runCount
+				groupedHeaderBytesSaved = normalHeaderBytes - groupHeaderBytes
+				ungroupedPackets = 0
+				singleRunGrouped = true
+				if runCount >= TRANSPOSE_MIN_ROWS and stream.uniformSize > 0 then
+					transposeShape = {
+						offset = 2 + groupHeaderBytes,
+						width = stream.uniformSize,
+						rows = runCount,
+					}
+				end
+			else
+				itemCount = runCount
+				exactSize = stream.cursor
+				ungroupedPackets = runCount
+			end
+		else
+			itemCount, exactSize, groupedRuns, groupedPackets, groupedHeaderBytesSaved, ungroupedPackets =
+				measureReliableCompaction(stream)
+		end
 	else
 		local val = ((seqCounter or 0) + 1) % 65536
 		buffer.writeu16(stream.b, 0, val)
@@ -1076,10 +1136,12 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 		nextSeq = val
 	end
 
-	local gcStart = Batcher.beginDebugGc()
+	local gcStart: number? = if debugGcEnabled then gcinfo() else nil
 	local exactBuffer = acquireExactBuffer(exactSize)
 	if reliable then
-		if groupedRuns > 0 then
+		if singleRunGrouped then
+			writeSingleRunCompacted(stream.b, exactBuffer, singleRunId, stream.count, singleRunFixedLen)
+		elseif groupedRuns > 0 then
 			writeReliableCompacted(stream, exactBuffer, itemCount)
 		else
 			writeReliableHeader(stream.b, itemCount, 0)
@@ -1088,7 +1150,9 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 	else
 		buffer.copy(exactBuffer, 0, stream.b, 0, stream.cursor)
 	end
-	Batcher.recordDebugGc("commit", gcStart)
+	if debugGcEnabled and gcStart ~= nil then
+		recordGcDelta("commit", gcinfo() - gcStart)
+	end
 	recordCommit(reliable, exactSize)
 
 	if reliable then
@@ -1099,7 +1163,6 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 			compressionProfile = COMPRESSION_BITPACKED
 		end
 		batchCompressionProfiles[exactBuffer] = compressionProfile
-		local transposeShape = measureTransposeShape(stream)
 		if transposeShape then
 			batchTransposeShapes[exactBuffer] = transposeShape
 		end
@@ -1116,6 +1179,8 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 	stream.cursor = reliable and 2 or 4
 	stream.textBytes = 0
 	stream.bitpackedBytes = 0
+	stream.singleRunPacketId = 0
+	stream.uniformSize = -1
 
 	return exactBuffer, nextSeq
 end
@@ -1148,14 +1213,18 @@ local function allocateInStream(
 		end
 	end
 
-	if stream.cursor + entrySize > buffer.len(stream.b) then
-		local gcStart = Batcher.beginDebugGc()
-		local newB = buffer.create(math.max(buffer.len(stream.b) * 2, stream.cursor + entrySize))
+	if stream.cursor + entrySize > stream.capacity then
+		local gcStart: number? = if debugGcEnabled then gcinfo() else nil
+		local newSize = math.max(stream.capacity * 2, stream.cursor + entrySize)
+		local newB = buffer.create(newSize)
 		buffer.copy(newB, 0, stream.b, 0, stream.cursor)
-		Batcher.recordDebugGc("send", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("send", gcinfo() - gcStart)
+		end
 		stream.b = newB
+		stream.capacity = newSize
 		debugStats.streamGrowths += 1
-		debugStats.streamGrowthBytes += buffer.len(newB)
+		debugStats.streamGrowthBytes += newSize
 	end
 
 	local offset = stream.cursor
@@ -1166,31 +1235,56 @@ local function allocateInStream(
 		offset += 2
 	end
 
-	stream.cursor += entrySize
-	stream.count += 1
 	if reliable then
-		local compressionProfile = packetCompressionProfiles[packetId] or COMPRESSION_GENERAL
-		if compressionProfile == COMPRESSION_TEXT then
-			stream.textBytes += size
-		elseif compressionProfile == COMPRESSION_BITPACKED then
-			stream.bitpackedBytes += size
+		if stream.count == 0 then
+			stream.singleRunPacketId = if packetId > 0 then packetId else -1
+			stream.uniformSize = size
+		else
+			if stream.singleRunPacketId ~= packetId then
+				stream.singleRunPacketId = -1
+			end
+			if stream.uniformSize ~= size then
+				stream.uniformSize = -1
+			end
+		end
+
+		local compressionProfile = packetCompressionProfiles[packetId]
+		if compressionProfile then
+			if compressionProfile == COMPRESSION_TEXT then
+				stream.textBytes += size
+			elseif compressionProfile == COMPRESSION_BITPACKED then
+				stream.bitpackedBytes += size
+			end
 		end
 	end
+
+	stream.cursor += entrySize
+	stream.count += 1
 
 	return stream.b, offset + 1, seqCounter
 end
 
 type DispatchFn = (packetId: number, b: buffer, offset: number, sender: Player?, needsConsumed: boolean?) -> number?
+type DispatchRunFn = (
+	packetId: number,
+	b: buffer,
+	offset: number,
+	runCount: number,
+	fixedPayloadLen: number?,
+	sender: Player?
+) -> (number?, number)
 
 -- [ Internal API ]
 
-function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
-	local gcStart = Batcher.beginDebugGc()
+function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn, dispatchRun: DispatchRunFn?)
+	local gcStart: number? = if debugGcEnabled then gcinfo() else nil
 	local cursor = 0
 	local bufLen = buffer.len(b)
 
 	if bufLen < 2 then
-		Batcher.recordDebugGc("receiveDecode", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("receiveDecode", gcinfo() - gcStart)
+		end
 		return
 	end
 
@@ -1207,7 +1301,9 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 
 		if id == RELIABLE_RUN_MARKER then
 			if cursor + 2 > bufLen then
-				Batcher.recordDebugGc("receiveDecode", gcStart)
+				if debugGcEnabled and gcStart ~= nil then
+					recordGcDelta("receiveDecode", gcinfo() - gcStart)
+				end
 				return
 			end
 
@@ -1216,7 +1312,9 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 
 			if runPacketId == RELIABLE_LONG_RUN_MARKER then
 				if cursor + 4 > bufLen then
-					Batcher.recordDebugGc("receiveDecode", gcStart)
+					if debugGcEnabled and gcStart ~= nil then
+						recordGcDelta("receiveDecode", gcinfo() - gcStart)
+					end
 					return
 				end
 
@@ -1229,15 +1327,31 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 			end
 
 			if runPacketId == 0 or runCount == 0 then
-				Batcher.recordDebugGc("receiveDecode", gcStart)
+				if debugGcEnabled and gcStart ~= nil then
+					recordGcDelta("receiveDecode", gcinfo() - gcStart)
+				end
 				return
 			end
 
 			local fixedPayloadLen = packetFixedSizes[runPacketId]
+			if dispatchRun and not debugGcEnabled then
+				local nextCursor, decodedBytes = dispatchRun(runPacketId, b, cursor, runCount, fixedPayloadLen, sender)
+				if decodedBytes > 0 then
+					debugStats.groupedDecodeBytes += decodedBytes
+				end
+				if not nextCursor then
+					return
+				end
+				cursor = nextCursor
+				continue
+			end
+
 			if fixedPayloadLen then
 				for _ = 1, runCount do
 					if cursor + fixedPayloadLen > bufLen then
-						Batcher.recordDebugGc("receiveDecode", gcStart)
+						if debugGcEnabled and gcStart ~= nil then
+							recordGcDelta("receiveDecode", gcinfo() - gcStart)
+						end
 						return
 					end
 
@@ -1245,20 +1359,26 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 					cursor += fixedPayloadLen
 					debugStats.groupedDecodeBytes += fixedPayloadLen
 
-					Batcher.recordDebugGc("receiveDecode", gcStart)
+					if debugGcEnabled and gcStart ~= nil then
+						recordGcDelta("receiveDecode", gcinfo() - gcStart)
+					end
 					dispatch(runPacketId, b, payloadOffset, sender)
-					gcStart = Batcher.beginDebugGc()
+					gcStart = if debugGcEnabled then gcinfo() else nil
 				end
 			else
 				for _ = 1, runCount do
 					if cursor >= bufLen then
-						Batcher.recordDebugGc("receiveDecode", gcStart)
+						if debugGcEnabled and gcStart ~= nil then
+							recordGcDelta("receiveDecode", gcinfo() - gcStart)
+						end
 						return
 					end
 
 					local payloadOffset = cursor
 
-					Batcher.recordDebugGc("receiveDecode", gcStart)
+					if debugGcEnabled and gcStart ~= nil then
+						recordGcDelta("receiveDecode", gcinfo() - gcStart)
+					end
 					local consumedBytes = dispatch(runPacketId, b, payloadOffset, sender, true)
 					if not consumedBytes or consumedBytes <= 0 or payloadOffset + consumedBytes > bufLen then
 						return
@@ -1266,7 +1386,7 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 
 					cursor += consumedBytes
 					debugStats.groupedDecodeBytes += consumedBytes
-					gcStart = Batcher.beginDebugGc()
+					gcStart = if debugGcEnabled then gcinfo() else nil
 				end
 			end
 
@@ -1289,19 +1409,25 @@ function Batcher.processBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
 		local payloadOffset = cursor
 		cursor += payloadLen
 
-		Batcher.recordDebugGc("receiveDecode", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("receiveDecode", gcinfo() - gcStart)
+		end
 		dispatch(id, b, payloadOffset, sender)
-		gcStart = Batcher.beginDebugGc()
+		gcStart = if debugGcEnabled then gcinfo() else nil
 	end
 
-	Batcher.recordDebugGc("receiveDecode", gcStart)
+	if debugGcEnabled and gcStart ~= nil then
+		recordGcDelta("receiveDecode", gcinfo() - gcStart)
+	end
 end
 
 function Batcher.processUnreliableBatch(b: buffer, sender: Player?, dispatch: DispatchFn)
-	local gcStart = Batcher.beginDebugGc()
+	local gcStart: number? = if debugGcEnabled then gcinfo() else nil
 	local bufLen = buffer.len(b)
 	if bufLen < 4 then
-		Batcher.recordDebugGc("receiveDecode", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("receiveDecode", gcinfo() - gcStart)
+		end
 		return
 	end
 
@@ -1317,7 +1443,9 @@ function Batcher.processUnreliableBatch(b: buffer, sender: Player?, dispatch: Di
 	-- We use a half-window comparison to handle 16-bit wraparound correctly.
 	local diff = (seq - lastSeq) % 65536
 	if diff == 0 or diff > 32768 then
-		Batcher.recordDebugGc("receiveDecode", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("receiveDecode", gcinfo() - gcStart)
+		end
 		return -- Stale or duplicate.
 	end
 
@@ -1356,12 +1484,16 @@ function Batcher.processUnreliableBatch(b: buffer, sender: Player?, dispatch: Di
 		local payloadOffset = cursor
 		cursor += payloadLen
 
-		Batcher.recordDebugGc("receiveDecode", gcStart)
+		if debugGcEnabled and gcStart ~= nil then
+			recordGcDelta("receiveDecode", gcinfo() - gcStart)
+		end
 		dispatch(id, b, payloadOffset, sender)
-		gcStart = Batcher.beginDebugGc()
+		gcStart = if debugGcEnabled then gcinfo() else nil
 	end
 
-	Batcher.recordDebugGc("receiveDecode", gcStart)
+	if debugGcEnabled and gcStart ~= nil then
+		recordGcDelta("receiveDecode", gcinfo() - gcStart)
+	end
 end
 
 -- [ Enqueue API ]
