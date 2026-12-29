@@ -404,4 +404,191 @@ do
 	Batcher.allocateForPlayer = origAllocate
 end
 
+do
+	-- grouped run dispatch (_dispatchRun), mid-run disconnect/error, decodeSafe pcall isolation, debugGc toggle
+	local origWarn = env.warn
+	local capturedWarns: { string } = {}
+	env.warn = function(msg: any)
+		table.insert(capturedWarns, tostring(msg))
+	end
+
+	local function buildGroupedFixedBatch(pktId: number, values: { number }, trailerPktId: number?, trailerVal: number?)
+		local itemCount = if trailerPktId then 2 else 1
+		local len = 2 + 3 + #values + (if trailerPktId then 5 else 0)
+		local b = buffer.create(len)
+		buffer.writeu16(b, 0, itemCount)
+		buffer.writeu8(b, 2, 0)
+		buffer.writeu8(b, 3, pktId)
+		buffer.writeu8(b, 4, #values)
+		for i = 1, #values do
+			buffer.writeu8(b, 4 + i, values[i])
+		end
+		if trailerPktId and trailerVal ~= nil then
+			local pos = 5 + #values
+			buffer.writeu8(b, pos, trailerPktId)
+			buffer.writeu32(b, pos + 1, trailerVal)
+		end
+		return b
+	end
+
+	local function buildGroupedVarBatch(pktId: number, items: { string })
+		local total = 2 + 3
+		for i = 1, #items do
+			total += 1 + #items[i]
+		end
+		local b = buffer.create(total)
+		buffer.writeu16(b, 0, 1)
+		buffer.writeu8(b, 2, 0)
+		buffer.writeu8(b, 3, pktId)
+		buffer.writeu8(b, 4, #items)
+		local pos = 5
+		for i = 1, #items do
+			local s = items[i]
+			buffer.writeu8(b, pos, #s)
+			buffer.writestring(b, pos + 1, s, #s)
+			pos += 1 + #s
+		end
+		return b
+	end
+
+	local FixedRun = Packet.definePacket({ name = "FixedRun", schema = { v = Types.u8 }, reliable = true })
+	local VarRun = Packet.definePacket({ name = "VarRun", schema = { s = Types.string8 }, reliable = true })
+	local ThrowingType: Types.Type<number> = {
+		read = function(b: buffer, cursor: number)
+			local v = buffer.readu8(b, cursor)
+			if v == 99 then
+				error("bad-read")
+			end
+			return v
+		end,
+		write = buffer.writeu8,
+		size = 1,
+		getSize = function()
+			return 1
+		end,
+		isFixed = true,
+	}
+	local ThrowingRun = Packet.definePacket({
+		name = "ThrowingRun",
+		schema = { v = ThrowingType },
+		reliable = true,
+	})
+
+	local fixedRunId = 4
+	local varRunId = 5
+	local throwingRunId = 6
+	local senderObj: Player = { name = "budi" } :: any
+
+	local gotFixed: { number } = {}
+	local cFixed = FixedRun:listen(function(d, sender)
+		assert(sender == senderObj, "fixed run sender mismatch")
+		table.insert(gotFixed, d.v)
+	end)
+	Batcher.resetDebugStats()
+	Batcher.setDebugGcEnabled(false)
+	Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 10, 20, 30, 40 }), senderObj)
+	assert(#gotFixed == 4 and gotFixed[1] == 10 and gotFixed[4] == 40, "fixed _dispatchRun did not deliver all items")
+	local sOff = Batcher.getDebugStats()
+	assert(sOff.groupedDecodeBytes == 4, "fixed _dispatchRun groupedDecodeBytes mismatch")
+	assert(
+		sOff.sendGcSamples == 0
+			and sOff.packetDecodeGcSamples == 0
+			and sOff.listenerCallGcSamples == 0
+			and sOff.receiveDecodeGcSamples == 0,
+		"debugGc samples must stay 0 when disabled"
+	)
+	cFixed:Disconnect()
+
+	-- sole listener disconnects mid-run; remaining items still advance cursor to reach trailing PingPacket
+	local gotBeforeDisc = 0
+	local gotTrailer = 0
+	local cSole: any
+	cSole = FixedRun:listen(function()
+		gotBeforeDisc += 1
+		cSole:Disconnect()
+	end)
+	local cTrailer = PingPacket:listen(function(d)
+		gotTrailer += d.count
+	end)
+	Batcher.resetDebugStats()
+	Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 1, 2, 3, 4 }, packetId, 777), senderObj)
+	assert(gotBeforeDisc == 1, "sole listener ran after disconnecting mid-run")
+	assert(gotTrailer == 777, "trailing packet after mid-run disconnect was lost")
+	assert(Batcher.getDebugStats().groupedDecodeBytes == 4, "mid-run disconnect groupedDecodeBytes mismatch")
+	cTrailer:Disconnect()
+
+	-- error inside one run item warns with prefix and delivers remaining items
+	table.clear(capturedWarns)
+	local gotAfterErr: { number } = {}
+	local cErr = FixedRun:listen(function(d)
+		if d.v == 2 then
+			error("run-boom")
+		end
+		table.insert(gotAfterErr, d.v)
+	end)
+	Packet._dispatch(buildGroupedFixedBatch(fixedRunId, { 1, 2, 3, 4 }), senderObj)
+	assert(
+		#gotAfterErr == 3 and gotAfterErr[1] == 1 and gotAfterErr[2] == 3 and gotAfterErr[3] == 4,
+		"run listener error skipped remaining items"
+	)
+	assert(
+		#capturedWarns == 1
+			and capturedWarns[1]:find("[Satset] Packet 'FixedRun' listener error: ", 1, true) == 1
+			and capturedWarns[1]:find("run-boom", 1, true) ~= nil,
+		"run listener error warn mismatch"
+	)
+	cErr:Disconnect()
+
+	-- variable run parity and debugGc enabled sampling
+	local gotVar: { string } = {}
+	local cVar = VarRun:listen(function(d, sender)
+		assert(sender == senderObj, "var run sender mismatch")
+		table.insert(gotVar, d.s)
+	end)
+	Batcher.resetDebugStats()
+	Packet._dispatch(buildGroupedVarBatch(varRunId, { "aa", "bbb", "cccc", "d" }), senderObj)
+	assert(
+		#gotVar == 4 and gotVar[1] == "aa" and gotVar[2] == "bbb" and gotVar[3] == "cccc" and gotVar[4] == "d",
+		"variable _dispatchRun mismatch"
+	)
+	assert(Batcher.getDebugStats().groupedDecodeBytes == 14, "variable _dispatchRun groupedDecodeBytes mismatch")
+
+	-- custom throwing read (decodeSafe == false) stays isolated by pcall
+	local gotThrow: { number } = {}
+	local cThrow = ThrowingRun:listen(function(d)
+		table.insert(gotThrow, d.v)
+	end)
+	Packet._dispatch(buildGroupedFixedBatch(throwingRunId, { 5, 99, 7, 8 }), senderObj)
+	assert(
+		#gotThrow == 3 and gotThrow[1] == 5 and gotThrow[2] == 7 and gotThrow[3] == 8,
+		"throwing decodeSafe=false reader was not isolated"
+	)
+	cThrow:Disconnect()
+
+	-- debugGc enabled records samples across send, receiveDecode, packetDecode, and listenerCall
+	local pMock: Player = { name = "gcplayer" } :: any
+	Batcher.resetDebugStats()
+	Batcher.setDebugGcEnabled(true)
+	VarRun:fireClient(pMock, { s = "hi" })
+	Packet._dispatch(buildGroupedVarBatch(varRunId, { "x", "yy", "zzz", "w" }), senderObj)
+	Batcher.setDebugGcEnabled(false)
+	local sOn = Batcher.getDebugStats()
+	assert(
+		sOn.sendGcSamples > 0
+			and sOn.receiveDecodeGcSamples > 0
+			and sOn.packetDecodeGcSamples > 0
+			and sOn.listenerCallGcSamples > 0,
+		"debugGc enabled did not record all expected GC buckets"
+	)
+	cVar:Disconnect()
+
+	-- unknown packetId inside fixed and variable runs does not crash
+	local nextUnknownFixed, bytesUnknownFixed = Packet._dispatchRun(200, buffer.create(4), 0, 4, 1, senderObj)
+	assert(nextUnknownFixed == 4 and bytesUnknownFixed == 4, "unknown fixed run advance mismatch")
+	local nextUnknownVar, bytesUnknownVar = Packet._dispatchRun(201, buffer.create(8), 0, 4, nil, senderObj)
+	assert(nextUnknownVar == nil and bytesUnknownVar == 0, "unknown variable run must abort with 0 bytes")
+
+	env.warn = origWarn
+end
+
 print("listener leak, fireAllExcept, and fireClient guard tests passed")

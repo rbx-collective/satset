@@ -144,10 +144,14 @@ local function recordSend(player: Player, payload: buffer)
 	local bytes = buffer.create(buffer.len(payload))
 	buffer.copy(bytes, 0, payload, 0, buffer.len(payload))
 
-	local packetId = buffer.readu8(payload, 3)
-	local runCount = if packetId == RELIABLE_LONG_RUN_MARKER
-		then buffer.readu16(payload, 5)
-		else buffer.readu8(payload, 4)
+	local packetId = 0
+	local runCount = 0
+	if buffer.len(payload) >= 5 and buffer.readu8(payload, 2) == 0 then
+		packetId = buffer.readu8(payload, 3)
+		runCount = if packetId == RELIABLE_LONG_RUN_MARKER
+			then buffer.readu16(payload, 5)
+			else buffer.readu8(payload, 4)
+	end
 
 	table.insert(captures, {
 		playerName = if player ~= nil then player.name else "broadcast",
@@ -706,6 +710,216 @@ do
 		assert(dec4[i] == m4[i].msg, `text frame 4 index {i} mismatch`)
 		assert(dec5[i] == m5[i].msg, `text frame 5 index {i} mismatch`)
 	end
+end
+
+-- Scenario 6 exercises single-run fast compaction across fixed/var widths,
+-- counts 1..256, uniform vs non-uniform transpose, threshold splits, and mixed ids
+do
+	local EmptyPkt = Packet.definePacket({ name = "EmptyRun", schema = {}, reliable = true })
+	local Fix1 = Packet.definePacket({ name = "Fix1Run", schema = { v = Types.u8 }, reliable = true })
+	local Fix2 = Packet.definePacket({ name = "Fix2Run", schema = { v = Types.u16 }, reliable = true })
+	local Fix4 = Packet.definePacket({ name = "Fix4Run", schema = { v = Types.u32 }, reliable = true })
+	local Fix6 = Packet.definePacket({
+		name = "Fix6Run",
+		schema = { a = Types.u16, b = Types.u32 },
+		reliable = true,
+	})
+	local VarRun = Packet.definePacket({ name = "VarCompRun", schema = { s = Types.string8 }, reliable = true })
+
+	local p6 = { name = "singlecomp" }
+	table.insert(currentPlayers, p6)
+	Batcher.setDebugGcEnabled(false)
+
+	local function decodeFixedIds(bytes: buffer, player: any, width: number): { number }
+		local vals: { number } = {}
+		Batcher.processBatch(bytes, player, function(_pid: number, b: buffer, offset: number): number?
+			if width == 1 then
+				table.insert(vals, buffer.readu8(b, offset))
+			elseif width == 2 then
+				table.insert(vals, buffer.readu16(b, offset))
+			elseif width == 4 then
+				table.insert(vals, buffer.readu32(b, offset))
+			elseif width == 6 then
+				table.insert(vals, buffer.readu16(b, offset) + buffer.readu32(b, offset + 2))
+			else
+				table.insert(vals, 0)
+			end
+			return width
+		end)
+		return vals
+	end
+
+	local function decodeStrings(bytes: buffer, player: any): { string }
+		local vals: { string } = {}
+		Batcher.processBatch(bytes, player, function(_pid: number, b: buffer, offset: number): number?
+			local len = buffer.readu8(b, offset)
+			table.insert(vals, buffer.readstring(b, offset + 1, len))
+			return 1 + len
+		end)
+		return vals
+	end
+
+	local counts = { 1, 2, 3, 4, 15, 16, 255, 256 }
+	for _, n in counts do
+		local pLocal = { name = `p6_{n}` }
+		table.insert(currentPlayers, pLocal)
+
+		for _ = 1, n do
+			EmptyPkt:fireClient(pLocal, {})
+		end
+		local c0 = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, c0.bytes), `empty count {n} decode failed`)
+		local d0 = decodeFixedIds(c0.bytes, pLocal, 0)
+		assert(#d0 == n, `empty count {n} length mismatch`)
+
+		for i = 1, n do
+			Fix1:fireClient(pLocal, { v = i % 256 })
+		end
+		local c1 = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, c1.bytes), `fix1 count {n} decode failed`)
+		local d1 = decodeFixedIds(c1.bytes, pLocal, 1)
+		assert(#d1 == n and d1[1] == 1 and d1[n] == n % 256, `fix1 count {n} mismatch`)
+
+		for i = 1, n do
+			Fix2:fireClient(pLocal, { v = i * 3 })
+		end
+		local c2 = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, c2.bytes), `fix2 count {n} decode failed`)
+		local d2 = decodeFixedIds(c2.bytes, pLocal, 2)
+		assert(#d2 == n and d2[1] == 3 and d2[n] == n * 3, `fix2 count {n} mismatch`)
+
+		for i = 1, n do
+			Fix4:fireClient(pLocal, { v = i * 1000 })
+		end
+		local c4 = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, c4.bytes), `fix4 count {n} decode failed`)
+		local d4 = decodeFixedIds(c4.bytes, pLocal, 4)
+		assert(#d4 == n and d4[1] == 1000 and d4[n] == n * 1000, `fix4 count {n} mismatch`)
+
+		for i = 1, n do
+			Fix6:fireClient(pLocal, { a = i, b = i * 10 })
+		end
+		local c6 = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, c6.bytes), `fix6 count {n} decode failed`)
+		local d6 = decodeFixedIds(c6.bytes, pLocal, 6)
+		assert(#d6 == n and d6[1] == 11 and d6[n] == n * 11, `fix6 count {n} mismatch`)
+
+		for i = 1, n do
+			VarRun:fireClient(pLocal, { s = if i % 2 == 0 then "ab" else "cdef" })
+		end
+		local cv = captures[flush()]
+		assert(Batcher.decodeClientReliablePayload(pLocal, cv.bytes), `var count {n} decode failed`)
+		local dv = decodeStrings(cv.bytes, pLocal)
+		assert(#dv == n and dv[1] == "cdef" and dv[n] == (if n % 2 == 0 then "ab" else "cdef"), `var {n} mismatch`)
+	end
+
+	-- variable uniform (>= 16 rows, general profile) transposes; non-uniform does not
+	local VarGen = Packet.definePacket({
+		name = "VarGenRun",
+		schema = { data = Types.array(Types.u8) },
+		reliable = true,
+	})
+	local function makeBytes(fill: number, len: number): { number }
+		return table.create(len, fill)
+	end
+	local pUni = { name = "varuni" }
+	local pNonUni = { name = "varnonuni" }
+	table.insert(currentPlayers, pUni)
+	table.insert(currentPlayers, pNonUni)
+	local baseUni = statsSnapshot().transposed
+	for _ = 1, 20 do
+		VarGen:fireClient(pUni, { data = makeBytes(65, 32) })
+	end
+	local u1 = captures[flush()]
+	for i = 1, 20 do
+		VarGen:fireClient(pUni, { data = makeBytes(if i <= 10 then 65 else 66, 32) })
+	end
+	local u2 = captures[flush()]
+	assert(statsSnapshot().transposed - baseUni == 1, "uniform 20-row variable run must transpose")
+	assert(Batcher.decodeClientReliablePayload(pUni, u1.bytes), "uniform frame 1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pUni, u2.bytes), "uniform frame 2 decode failed")
+	local u2First = 0
+	local u2Last = 0
+	local u2Count = 0
+	Batcher.processBatch(u2.bytes, pUni, function(_pid: number, b: buffer, offset: number): number?
+		local n = buffer.readu16(b, offset)
+		u2Count += 1
+		if u2Count == 1 then
+			u2First = buffer.readu8(b, offset + 2)
+		elseif u2Count == 20 then
+			u2Last = buffer.readu8(b, offset + 2)
+		end
+		return 2 + n
+	end)
+	assert(u2Count == 20 and u2First == 65 and u2Last == 66, "uniform decoded values mismatch")
+
+	local baseNon = statsSnapshot().transposed
+	for i = 1, 20 do
+		VarGen:fireClient(pNonUni, { data = makeBytes(65, if i == 20 then 30 else 32) })
+	end
+	local nu1 = captures[flush()]
+	for i = 1, 20 do
+		VarGen:fireClient(pNonUni, { data = makeBytes(if i <= 10 then 65 else 66, if i == 20 then 30 else 32) })
+	end
+	local nu2 = captures[flush()]
+	assert(statsSnapshot().transposed - baseNon == 0, "non-uniform variable run must not transpose")
+	assert(Batcher.decodeClientReliablePayload(pNonUni, nu1.bytes), "non-uniform frame 1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pNonUni, nu2.bytes), "non-uniform frame 2 decode failed")
+
+	-- threshold split resets singleRunPacketId and uniformSize across commits inside one frame
+	local pSplit = { name = "splitreset" }
+	table.insert(currentPlayers, pSplit)
+	local capBefore = #captures
+	Batcher.configure({ reliableThreshold = 14 })
+	for i = 1, 6 do
+		Fix1:fireClient(pSplit, { v = i })
+	end
+	for i = 1, 4 do
+		Fix2:fireClient(pSplit, { v = i * 10 })
+	end
+	flush()
+	Batcher.configure({ reliableThreshold = 0 })
+	assert(#captures - capBefore >= 2, "reliableThreshold did not split frame into multiple commits")
+	local gotFix1: { number } = {}
+	local gotFix2: { number } = {}
+	for ci = capBefore + 1, #captures do
+		local cap = captures[ci]
+		assert(Batcher.decodeClientReliablePayload(pSplit, cap.bytes), `split commit {ci} decode failed`)
+		Batcher.processBatch(cap.bytes, pSplit, function(pid: number, b: buffer, offset: number): number?
+			if pid == 6 then
+				table.insert(gotFix1, buffer.readu8(b, offset))
+			elseif pid == 7 then
+				table.insert(gotFix2, buffer.readu16(b, offset))
+			end
+			return nil
+		end)
+	end
+	assert(#gotFix1 == 6 and gotFix1[1] == 1 and gotFix1[6] == 6, `split Fix1 values mismatch: got {#gotFix1}`)
+	assert(#gotFix2 == 4 and gotFix2[1] == 10 and gotFix2[4] == 40, `split Fix2 values mismatch: got {#gotFix2}`)
+
+	-- mixed ids in one flush skip transpose and preserve decode parity
+	local pMix = { name = "mixeds6" }
+	table.insert(currentPlayers, pMix)
+	local baseMix = statsSnapshot().transposed
+	for i = 1, 16 do
+		Fix4:fireClient(pMix, { v = i })
+	end
+	Fix1:fireClient(pMix, { v = 77 })
+	local mCap1 = captures[flush()]
+	for i = 1, 16 do
+		Fix4:fireClient(pMix, { v = if i <= 8 then i else i + 50 })
+	end
+	Fix1:fireClient(pMix, { v = 88 })
+	local mCap2 = captures[flush()]
+	assert(statsSnapshot().transposed - baseMix == 0, "mixed-id flush must not transpose")
+	assert(Batcher.decodeClientReliablePayload(pMix, mCap1.bytes), "mixed frame 1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pMix, mCap2.bytes), "mixed frame 2 decode failed")
+	local mixCount = 0
+	Batcher.processBatch(mCap2.bytes, pMix, function()
+		mixCount += 1
+		return nil
+	end)
+	assert(mixCount == 17, `mixed frame 2 count mismatch: got {mixCount}`)
 end
 
 print("batcher delta tests pass")
