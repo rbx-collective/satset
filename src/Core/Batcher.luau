@@ -24,6 +24,7 @@ local EXACT_BUFFER_POOL_MAX_BUFFER_SIZE = 512 * 1024
 local RELIABLE_RUN_MARKER = 0
 local RELIABLE_LONG_RUN_MARKER = 0
 local RELIABLE_SHORT_RUN_MAX = 255
+local RELIABLE_HEADER_SIZE = 2
 local RELIABLE_SHORT_GROUP_HEADER_SIZE = 3
 local RELIABLE_LONG_GROUP_HEADER_SIZE = 5
 -- One count bit buys a reversible bitpacked layout; 8191 items is still far beyond sane frame work
@@ -439,51 +440,83 @@ local function storeDeltaOriginal(entry: DeltaEntry?, src: buffer, len: number):
 	}
 end
 
-local function countZeroBytesInWord(value: number): number
-	local count = 0
-	if bit32.band(value, 0xFF) == 0 then
-		count += 1
+local function xorBufferInPlace(current: buffer, previous: buffer, len: number)
+	-- header stays raw so the receiver can decide whether XOR is allowed
+	if len <= RELIABLE_HEADER_SIZE then
+		return
 	end
-	if bit32.band(bit32.rshift(value, 8), 0xFF) == 0 then
-		count += 1
+
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		buffer.writeu32(current, offset, bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset)))
+		buffer.writeu32(
+			current,
+			offset + 4,
+			bit32.bxor(buffer.readu32(current, offset + 4), buffer.readu32(previous, offset + 4))
+		)
+		buffer.writeu32(
+			current,
+			offset + 8,
+			bit32.bxor(buffer.readu32(current, offset + 8), buffer.readu32(previous, offset + 8))
+		)
+		buffer.writeu32(
+			current,
+			offset + 12,
+			bit32.bxor(buffer.readu32(current, offset + 12), buffer.readu32(previous, offset + 12))
+		)
 	end
-	if bit32.band(bit32.rshift(value, 16), 0xFF) == 0 then
-		count += 1
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
+		buffer.writeu32(current, offset, bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset)))
 	end
-	if bit32.band(bit32.rshift(value, 24), 0xFF) == 0 then
-		count += 1
+
+	for offset = wordEnd, len - 1 do
+		buffer.writeu8(current, offset, bit32.bxor(buffer.readu8(current, offset), buffer.readu8(previous, offset)))
 	end
-	return count
 end
 
-local function xorBufferInPlace(current: buffer, previous: buffer, len: number, countZeros: boolean): number
+local function xorBufferInPlaceCountZeros(current: buffer, previous: buffer, len: number): number
 	local zeroBytes = 0
-	-- The header stays raw so the receiver can decide whether XOR is allowed
-	local wordStart = 2
-	if len <= wordStart then
+	if len <= RELIABLE_HEADER_SIZE then
 		return zeroBytes
 	end
 
-	local wordEnd = ((len - wordStart) // 4) * 4 + wordStart
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		local e0 = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
+		local e1 = bit32.bxor(buffer.readu32(current, offset + 4), buffer.readu32(previous, offset + 4))
+		local e2 = bit32.bxor(buffer.readu32(current, offset + 8), buffer.readu32(previous, offset + 8))
+		local e3 = bit32.bxor(buffer.readu32(current, offset + 12), buffer.readu32(previous, offset + 12))
+		buffer.writeu32(current, offset, e0)
+		buffer.writeu32(current, offset + 4, e1)
+		buffer.writeu32(current, offset + 8, e2)
+		buffer.writeu32(current, offset + 12, e3)
 
-	for offset = wordStart, wordEnd - 4, 4 do
+		-- SWAR zero-byte lanes stay strictly below 2^32 to avoid double-to-u32 overflow
+		local z0 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e0, 0x7F7F7F7F) + 0x7F7F7F7F, e0)), 0x80808080)
+		local z1 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e1, 0x7F7F7F7F) + 0x7F7F7F7F, e1)), 0x80808080)
+		local z2 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e2, 0x7F7F7F7F) + 0x7F7F7F7F, e2)), 0x80808080)
+		local z3 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e3, 0x7F7F7F7F) + 0x7F7F7F7F, e3)), 0x80808080)
+		local sum = bit32.rshift(z0, 7) + bit32.rshift(z1, 7) + bit32.rshift(z2, 7) + bit32.rshift(z3, 7)
+		sum += bit32.rshift(sum, 16)
+		zeroBytes += bit32.band(sum + bit32.rshift(sum, 8), 0x1F)
+	end
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
 		local encoded = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
 		buffer.writeu32(current, offset, encoded)
-
-		if countZeros then
-			if encoded == 0 then
-				zeroBytes += 4
-			else
-				zeroBytes += countZeroBytesInWord(encoded)
-			end
-		end
+		local z = bit32.band(bit32.bnot(bit32.bor(bit32.band(encoded, 0x7F7F7F7F) + 0x7F7F7F7F, encoded)), 0x80808080)
+		local sum = bit32.rshift(z, 7)
+		sum += bit32.rshift(sum, 16)
+		zeroBytes += bit32.band(sum + bit32.rshift(sum, 8), 0x07)
 	end
 
 	for offset = wordEnd, len - 1 do
 		local encoded = bit32.bxor(buffer.readu8(current, offset), buffer.readu8(previous, offset))
 		buffer.writeu8(current, offset, encoded)
-
-		if countZeros and encoded == 0 then
+		if encoded == 0 then
 			zeroBytes += 1
 		end
 	end
@@ -491,22 +524,44 @@ local function xorBufferInPlace(current: buffer, previous: buffer, len: number, 
 	return zeroBytes
 end
 
-local function countXorZeroBytes(current: buffer, previous: buffer, len: number): number
+local function countXorZeroBytes(current: buffer, previous: buffer, len: number, maxNonZero: number?): number
 	local zeroBytes = 0
-	local wordStart = 2
-	if len <= wordStart then
+	if len <= RELIABLE_HEADER_SIZE then
 		return zeroBytes
 	end
 
-	local wordEnd = ((len - wordStart) // 4) * 4 + wordStart
+	local nonZeroBytes = 0
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		local e0 = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
+		local e1 = bit32.bxor(buffer.readu32(current, offset + 4), buffer.readu32(previous, offset + 4))
+		local e2 = bit32.bxor(buffer.readu32(current, offset + 8), buffer.readu32(previous, offset + 8))
+		local e3 = bit32.bxor(buffer.readu32(current, offset + 12), buffer.readu32(previous, offset + 12))
 
-	for offset = wordStart, wordEnd - 4, 4 do
-		local encoded = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
-		if encoded == 0 then
-			zeroBytes += 4
-		else
-			zeroBytes += countZeroBytesInWord(encoded)
+		local z0 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e0, 0x7F7F7F7F) + 0x7F7F7F7F, e0)), 0x80808080)
+		local z1 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e1, 0x7F7F7F7F) + 0x7F7F7F7F, e1)), 0x80808080)
+		local z2 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e2, 0x7F7F7F7F) + 0x7F7F7F7F, e2)), 0x80808080)
+		local z3 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e3, 0x7F7F7F7F) + 0x7F7F7F7F, e3)), 0x80808080)
+		local sum = bit32.rshift(z0, 7) + bit32.rshift(z1, 7) + bit32.rshift(z2, 7) + bit32.rshift(z3, 7)
+		sum += bit32.rshift(sum, 16)
+		local z = bit32.band(sum + bit32.rshift(sum, 8), 0x1F)
+		zeroBytes += z
+
+		if maxNonZero then
+			nonZeroBytes += 16 - z
+			if nonZeroBytes > maxNonZero then
+				return zeroBytes
+			end
 		end
+	end
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
+		local encoded = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
+		local z = bit32.band(bit32.bnot(bit32.bor(bit32.band(encoded, 0x7F7F7F7F) + 0x7F7F7F7F, encoded)), 0x80808080)
+		local sum = bit32.rshift(z, 7)
+		sum += bit32.rshift(sum, 16)
+		zeroBytes += bit32.band(sum + bit32.rshift(sum, 8), 0x07)
 	end
 
 	for offset = wordEnd, len - 1 do
@@ -518,40 +573,78 @@ local function countXorZeroBytes(current: buffer, previous: buffer, len: number)
 	return zeroBytes
 end
 
-local function transposePayloads(batch: buffer, shape: TransposeShape, scratch: buffer): boolean
-	local matrixLen = shape.width * shape.rows
-	if shape.offset + matrixLen > buffer.len(batch) or matrixLen > buffer.len(scratch) then
+local function transposeMatrix(
+	batch: buffer,
+	offset: number,
+	srcRows: number,
+	srcCols: number,
+	scratch: buffer
+): boolean
+	local matrixLen = srcRows * srcCols
+	if offset + matrixLen > buffer.len(batch) or matrixLen > buffer.len(scratch) then
 		return false
 	end
 
-	for column = 0, shape.width - 1 do
-		local target = column * shape.rows
-		for row = 0, shape.rows - 1 do
-			local source = shape.offset + row * shape.width + column
-			buffer.writeu8(scratch, target + row, buffer.readu8(batch, source))
+	local fullRows = srcRows - (srcRows % 4)
+	local fullCols = srcCols - (srcCols % 4)
+	local stride1 = srcCols
+	local stride2 = srcCols * 2
+	local stride3 = srcCols * 3
+	local stride4 = srcCols * 4
+	local dstStride1 = srcRows
+	local dstStride2 = srcRows * 2
+	local dstStride3 = srcRows * 3
+
+	-- 4x4 byte-block butterfly keeps 2-arg bit32 calls on FASTCALL2
+	for col = 0, fullCols - 1, 4 do
+		local dstBase = col * srcRows
+		local srcPos = offset + col
+		for row = 0, fullRows - 1, 4 do
+			local w0 = buffer.readu32(batch, srcPos)
+			local w1 = buffer.readu32(batch, srcPos + stride1)
+			local w2 = buffer.readu32(batch, srcPos + stride2)
+			local w3 = buffer.readu32(batch, srcPos + stride3)
+			srcPos += stride4
+
+			local t0 = bit32.bor(bit32.band(w0, 0x00FF00FF), bit32.lshift(bit32.band(w1, 0x00FF00FF), 8))
+			local t1 = bit32.bor(bit32.band(bit32.rshift(w0, 8), 0x00FF00FF), bit32.band(w1, 0xFF00FF00))
+			local t2 = bit32.bor(bit32.band(w2, 0x00FF00FF), bit32.lshift(bit32.band(w3, 0x00FF00FF), 8))
+			local t3 = bit32.bor(bit32.band(bit32.rshift(w2, 8), 0x00FF00FF), bit32.band(w3, 0xFF00FF00))
+
+			local dstPos = dstBase + row
+			buffer.writeu32(scratch, dstPos, bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16)))
+			buffer.writeu32(scratch, dstPos + dstStride1, bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16)))
+			buffer.writeu32(scratch, dstPos + dstStride2, bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000)))
+			buffer.writeu32(scratch, dstPos + dstStride3, bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000)))
 		end
 	end
 
-	buffer.copy(batch, shape.offset, scratch, 0, matrixLen)
+	for col = fullCols, srcCols - 1 do
+		local dstBase = col * srcRows
+		local srcPos = offset + col
+		for row = 0, srcRows - 1 do
+			buffer.writeu8(scratch, dstBase + row, buffer.readu8(batch, srcPos))
+			srcPos += srcCols
+		end
+	end
+
+	for row = fullRows, srcRows - 1 do
+		local srcBase = offset + row * srcCols
+		for col = 0, fullCols - 1 do
+			buffer.writeu8(scratch, col * srcRows + row, buffer.readu8(batch, srcBase + col))
+		end
+	end
+
+	buffer.copy(batch, offset, scratch, 0, matrixLen)
 	return true
 end
 
+local function transposePayloads(batch: buffer, shape: TransposeShape, scratch: buffer): boolean
+	return transposeMatrix(batch, shape.offset, shape.rows, shape.width, scratch)
+end
+
 local function restoreTransposedPayloads(batch: buffer, shape: TransposeShape, scratch: buffer): boolean
-	local matrixLen = shape.width * shape.rows
-	if shape.offset + matrixLen > buffer.len(batch) or matrixLen > buffer.len(scratch) then
-		return false
-	end
-
-	for column = 0, shape.width - 1 do
-		local source = shape.offset + column * shape.rows
-		for row = 0, shape.rows - 1 do
-			local target = row * shape.width + column
-			buffer.writeu8(scratch, target, buffer.readu8(batch, source + row))
-		end
-	end
-
-	buffer.copy(batch, shape.offset, scratch, 0, matrixLen)
-	return true
+	return transposeMatrix(batch, shape.offset, shape.width, shape.rows, scratch)
 end
 
 local function readTransposeShape(batch: buffer, logicalLen: number): TransposeShape?
@@ -620,36 +713,34 @@ local function encodeReliableDelta(entry: DeltaEntry?, batch: buffer): DeltaEntr
 	local scratch = getDeltaBuffer(entry.scratch, len)
 	buffer.copy(scratch, 0, batch, 0, len)
 
-	local zeroBytes: number
+	local payloadLen = len - RELIABLE_HEADER_SIZE
+	local textMinZeros = math.floor(payloadLen * TEXT_DELTA_MIN_ZERO_RATIO)
+	local zeroBytes = 0
 	if compressionProfile == COMPRESSION_TEXT then
-		zeroBytes = countXorZeroBytes(batch, entry.previous, len)
+		-- early exit only when debug zero-byte accounting is off so debugStats.deltaZeroBytes stays exact
+		local maxNonZero = if debugGcEnabled then nil else payloadLen - textMinZeros
+		zeroBytes = countXorZeroBytes(batch, entry.previous, len, maxNonZero)
+	elseif debugGcEnabled or compressionProfile == COMPRESSION_BITPACKED or transposeShape ~= nil then
+		zeroBytes = xorBufferInPlaceCountZeros(batch, entry.previous, len)
 	else
-		-- The transpose gate needs the zero count whenever a shape exists,
-		-- beyond the debug-only and bitpacked counting paths.
-		zeroBytes = xorBufferInPlace(
-			batch,
-			entry.previous,
-			len,
-			debugGcEnabled or compressionProfile == COMPRESSION_BITPACKED or transposeShape ~= nil
-		)
+		xorBufferInPlace(batch, entry.previous, len)
 	end
 
 	if debugGcEnabled then
 		debugStats.deltaZeroBytes += zeroBytes
 	end
 
-	local useRaw = compressionProfile == COMPRESSION_TEXT
-		and zeroBytes < math.floor((len - 2) * TEXT_DELTA_MIN_ZERO_RATIO)
+	local useRaw = compressionProfile == COMPRESSION_TEXT and zeroBytes < textMinZeros
 
 	if useRaw then
 		writeReliableHeader(batch, itemCount, RELIABLE_TRACKED_FLAG)
 		debugStats.deltaRawChosen += 1
 	else
 		if compressionProfile == COMPRESSION_TEXT then
-			if zeroBytes == len - 2 then
-				buffer.fill(batch, 2, 0, len - 2)
+			if zeroBytes == payloadLen then
+				buffer.fill(batch, RELIABLE_HEADER_SIZE, 0, payloadLen)
 			else
-				xorBufferInPlace(batch, entry.previous, len, false)
+				xorBufferInPlace(batch, entry.previous, len)
 			end
 		end
 
@@ -714,7 +805,7 @@ local function decodeReliableDelta(entry: DeltaEntry?, batch: buffer): (DeltaEnt
 		end
 	end
 
-	xorBufferInPlace(batch, entry.previous, len, false)
+	xorBufferInPlace(batch, entry.previous, len)
 	writeReliableHeader(batch, itemCount, 0)
 
 	buffer.copy(scratch, 0, batch, 0, len)
