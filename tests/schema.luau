@@ -234,4 +234,102 @@ assert(fixedFail == nil and fixedBytes == 0, "truncated fixed buffer must return
 local dynFail, dynBytes = Serializer.decodeToTable(dynamicSchema, badBuffer, 0)
 assert(dynFail == nil and dynBytes == 0, "truncated dynamic buffer must return nil")
 
+-- Vector3 and Vector2 wire layout and non-finite clamping (Issue #42)
+do
+	local layoutV3 = buffer.create(12)
+	Types.Vector3.write(layoutV3, 0, Vector3.new(-10.5, 20.25, 30.75))
+	assert(
+		approx(buffer.readf32(layoutV3, 0), -10.5)
+			and approx(buffer.readf32(layoutV3, 4), 20.25)
+			and approx(buffer.readf32(layoutV3, 8), 30.75),
+		"Vector3 wire layout mismatch"
+	)
+
+	local badV3 = buffer.create(12)
+	Types.Vector3.write(badV3, 0, Vector3.new(0 / 0, math.huge, -math.huge))
+	assert(
+		buffer.readf32(badV3, 0) == 0 and buffer.readf32(badV3, 4) == 0 and buffer.readf32(badV3, 8) == 0,
+		"Vector3 encode must clamp NaN and Infinity to 0"
+	)
+
+	local partialV3 = buffer.create(12)
+	Types.Vector3.write(partialV3, 0, Vector3.new(1.5, 0 / 0, -3.25))
+	local partialOut = Types.Vector3.read(partialV3, 0)
+	assert(
+		approx(partialOut.X, 1.5) and partialOut.Y == 0 and approx(partialOut.Z, -3.25),
+		"Vector3 partial poison clamping failed"
+	)
+
+	local poisonV3 = buffer.create(12)
+	buffer.writeu32(poisonV3, 0, 0x7FC00000)
+	buffer.writeu32(poisonV3, 4, 0x7F800000)
+	buffer.writeu32(poisonV3, 8, 0xFF800000)
+	local poisonedOutV3 = Types.Vector3.read(poisonV3, 0)
+	assert(
+		poisonedOutV3.X == 0 and poisonedOutV3.Y == 0 and poisonedOutV3.Z == 0,
+		"Vector3 decode must clamp poisoned floats to 0"
+	)
+
+	local layoutV2 = buffer.create(8)
+	Types.Vector2.write(layoutV2, 0, Vector2.new(10.5, -20.25))
+	assert(
+		approx(buffer.readf32(layoutV2, 0), 10.5) and approx(buffer.readf32(layoutV2, 4), -20.25),
+		"Vector2 wire layout mismatch"
+	)
+
+	local badV2 = buffer.create(8)
+	Types.Vector2.write(badV2, 0, Vector2.new(0 / 0, math.huge))
+	assert(
+		buffer.readf32(badV2, 0) == 0 and buffer.readf32(badV2, 4) == 0,
+		"Vector2 encode must clamp NaN and Infinity to 0"
+	)
+
+	local poisonV2 = buffer.create(8)
+	buffer.writeu32(poisonV2, 0, 0x7FC00000)
+	buffer.writeu32(poisonV2, 4, 0xFF800000)
+	local poisonedOutV2 = Types.Vector2.read(poisonV2, 0)
+	assert(poisonedOutV2.X == 0 and poisonedOutV2.Y == 0, "Vector2 decode must clamp poisoned floats to 0")
+
+	local vec3Array = Types.array(Types.Vector3)
+	local sampleVecs = {
+		Vector3.new(1.5, -2.5, 3.5),
+		Vector3.new(0 / 0, math.huge, -math.huge),
+		Vector3.new(4.25, 0 / 0, -6.75),
+	}
+	local arrBuf = buffer.create(vec3Array.getSize(sampleVecs))
+	vec3Array.write(arrBuf, 0, sampleVecs)
+	assert(buffer.readu16(arrBuf, 0) == 3, "Vector3 array count header mismatch")
+	assert(
+		approx(buffer.readf32(arrBuf, 2), 1.5)
+			and approx(buffer.readf32(arrBuf, 6), -2.5)
+			and approx(buffer.readf32(arrBuf, 10), 3.5),
+		"Vector3 array wire layout mismatch"
+	)
+	local decodedVecs = vec3Array.read(arrBuf, 0)
+	assert(#decodedVecs == 3, "Vector3 array decoded length mismatch")
+	assert(
+		approx(decodedVecs[1].X, 1.5) and approx(decodedVecs[1].Y, -2.5) and approx(decodedVecs[1].Z, 3.5),
+		"Vector3 array valid element mismatch"
+	)
+	assert(
+		decodedVecs[2].X == 0 and decodedVecs[2].Y == 0 and decodedVecs[2].Z == 0,
+		"Vector3 array encode must clamp NaN and Infinity to 0"
+	)
+	assert(
+		approx(decodedVecs[3].X, 4.25) and decodedVecs[3].Y == 0 and approx(decodedVecs[3].Z, -6.75),
+		"Vector3 array partial poison clamping failed"
+	)
+
+	local poisonArr = buffer.create(2 + 12)
+	buffer.writeu16(poisonArr, 0, 1)
+	buffer.writeu32(poisonArr, 2, 0x7FC00000)
+	buffer.writeu32(poisonArr, 6, 0x7F800000)
+	buffer.writeu32(poisonArr, 10, 0xFF800000)
+	local poisonedArrOut = vec3Array.read(poisonArr, 0)
+	assert(
+		#poisonedArrOut == 1 and poisonedArrOut[1].X == 0 and poisonedArrOut[1].Y == 0 and poisonedArrOut[1].Z == 0,
+		"Vector3 array decode must clamp poisoned floats to 0"
+	)
+end
+
 print("schema tests passed")
