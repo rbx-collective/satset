@@ -487,4 +487,225 @@ do
 	end
 end
 
+-- [ Scenario 4: odd matrix transpose and non-16-byte XOR tail ]
+
+do
+	local OddRow = Packet.definePacket({
+		name = "OddRow",
+		schema = {
+			a1 = Types.u32,
+			a2 = Types.u32,
+			a3 = Types.u32,
+			a4 = Types.u32,
+			b1 = Types.u16,
+			c1 = Types.u8,
+		},
+		reliable = true,
+	})
+	local ODD_ROWS = 29
+	local ODD_WIDTH = 19
+
+	local function buildOddEvents(frame: number): { any }
+		local out = table.create(ODD_ROWS)
+		for i = 1, ODD_ROWS do
+			out[i] = {
+				a1 = i * 1000 + frame * 17,
+				a2 = i * 2000 + 7,
+				a3 = i * 3000 + 13,
+				a4 = i * 4000 + 29,
+				b1 = (i * 31) % 65535,
+				c1 = (i * 11 + frame * 5) % 256,
+			}
+		end
+		return out
+	end
+
+	local function decodeOddFields(from: buffer, offset: number): { any }
+		return {
+			a1 = buffer.readu32(from, offset),
+			a2 = buffer.readu32(from, offset + 4),
+			a3 = buffer.readu32(from, offset + 8),
+			a4 = buffer.readu32(from, offset + 12),
+			b1 = buffer.readu16(from, offset + 16),
+			c1 = buffer.readu8(from, offset + 18),
+		}
+	end
+
+	local p4 = { name = "oddshape" }
+	table.insert(currentPlayers, p4)
+
+	local f1 = buildOddEvents(1)
+	for i = 1, ODD_ROWS do
+		OddRow:fireClient(p4, f1[i])
+	end
+	local first = flush()
+
+	local f2 = buildOddEvents(2)
+	for i = 1, ODD_ROWS do
+		OddRow:fireClient(p4, f2[i])
+	end
+	local second = flush()
+
+	local cap1, cap2 = captures[first], captures[second]
+	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG, RELIABLE_TRANSPOSED_FLAG)
+	assert(buffer.len(cap1.bytes) == 5 + ODD_ROWS * ODD_WIDTH, "odd shape batch size mismatch")
+	assert(cap2.flags == expectedFlags, `odd shape frame 2 flags {string.format("%04x", cap2.flags)}`)
+
+	for col = 0, ODD_WIDTH - 1 do
+		for row = 0, ODD_ROWS - 1 do
+			local gotByte = buffer.readu8(cap2.bytes, 5 + col * ODD_ROWS + row)
+			if col >= 4 and col <= 17 then
+				assert(gotByte == 0, `odd shape constant column {col} row {row} must xor to 0`)
+			end
+		end
+	end
+
+	local rawFrame2 = buffer.create(buffer.len(cap1.bytes))
+	buffer.copy(rawFrame2, 0, cap1.bytes, 0, buffer.len(cap1.bytes))
+	for i = 1, ODD_ROWS do
+		local off = 5 + (i - 1) * ODD_WIDTH
+		buffer.writeu32(rawFrame2, off, f2[i].a1)
+		buffer.writeu32(rawFrame2, off + 4, f2[i].a2)
+		buffer.writeu32(rawFrame2, off + 8, f2[i].a3)
+		buffer.writeu32(rawFrame2, off + 12, f2[i].a4)
+		buffer.writeu16(rawFrame2, off + 16, f2[i].b1)
+		buffer.writeu8(rawFrame2, off + 18, f2[i].c1)
+	end
+	for col = 0, ODD_WIDTH - 1 do
+		for row = 0, ODD_ROWS - 1 do
+			local srcOff = 5 + row * ODD_WIDTH + col
+			local expected = bit32.bxor(buffer.readu8(rawFrame2, srcOff), buffer.readu8(cap1.bytes, srcOff))
+			local got = buffer.readu8(cap2.bytes, 5 + col * ODD_ROWS + row)
+			assert(got == expected, `odd shape transposed byte mismatch col={col} row={row}`)
+		end
+	end
+
+	assert(Batcher.decodeClientReliablePayload(p4, cap1.bytes) == true, "odd shape frame 1 decode rejected")
+	assert(Batcher.decodeClientReliablePayload(p4, cap2.bytes) == true, "odd shape frame 2 decode rejected")
+	local gotRows: { any } = {}
+	Batcher.processBatch(cap2.bytes, p4, function(packetId: number, b: buffer, offset: number): number?
+		assert(packetId == cap1.packetId, "odd shape unexpected packet id")
+		table.insert(gotRows, decodeOddFields(b, offset))
+		return nil
+	end)
+	assert(#gotRows == ODD_ROWS, `odd shape decoded {#gotRows} rows, expected {ODD_ROWS}`)
+	for i = 1, ODD_ROWS do
+		local a, b = gotRows[i], f2[i]
+		assert(
+			a.a1 == b.a1 and a.a2 == b.a2 and a.a3 == b.a3 and a.a4 == b.a4 and a.b1 == b.b1 and a.c1 == b.c1,
+			`odd shape row {i} mismatch`
+		)
+	end
+end
+
+-- [ Scenario 5: text profile early exit and debug zero accounting ]
+
+do
+	local TextBatch = Packet.definePacket({
+		name = "TextBatch",
+		schema = {
+			msg = Types.string8,
+		},
+		reliable = true,
+	})
+	local TEXT_COUNT = 20
+
+	local function buildMessages(tag: string, changedIdx: number?, changedByte: string?): { { msg: string } }
+		local out = table.create(TEXT_COUNT)
+		for i = 1, TEXT_COUNT do
+			local text = string.format("%s_%02d_abcdefghijklmn", tag, i)
+			if changedIdx == i and changedByte then
+				text = changedByte .. string.sub(text, 2)
+			end
+			out[i] = { msg = text }
+		end
+		return out
+	end
+
+	local function decodeMessages(bytes: buffer, player: any, expectedPacketId: number): { string }
+		local out: { string } = {}
+		Batcher.processBatch(bytes, player, function(packetId: number, b: buffer, offset: number): number?
+			assert(packetId == expectedPacketId, "text batch unexpected packet id")
+			local len = buffer.readu8(b, offset)
+			table.insert(out, buffer.readstring(b, offset + 1, len))
+			return 1 + len
+		end)
+		return out
+	end
+
+	local p5 = { name = "textearly" }
+	table.insert(currentPlayers, p5)
+	Batcher.setDebugGcEnabled(false)
+
+	local m1 = buildMessages("aa")
+	for i = 1, TEXT_COUNT do
+		TextBatch:fireClient(p5, m1[i])
+	end
+	local c1 = captures[flush()]
+
+	local beforeRaw = statsSnapshot().raw
+	local m2 = buildMessages("bb")
+	for i = 1, TEXT_COUNT do
+		TextBatch:fireClient(p5, m2[i])
+	end
+	local c2 = captures[flush()]
+	assert(c2.flags == RELIABLE_TRACKED_FLAG, "text <97.5% zeros must choose raw")
+	assert(statsSnapshot().raw - beforeRaw == 1, "text raw counter did not increment")
+
+	local beforeXor = statsSnapshot().xor
+	for i = 1, TEXT_COUNT do
+		TextBatch:fireClient(p5, m2[i])
+	end
+	local c3 = captures[flush()]
+	assert(c3.flags == bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG), "identical text must delta encode")
+	assert(statsSnapshot().xor - beforeXor == 1, "identical text did not increment xor counter")
+
+	local m4 = buildMessages("bb", 1, "Z")
+	for i = 1, TEXT_COUNT do
+		TextBatch:fireClient(p5, m4[i])
+	end
+	local c4 = captures[flush()]
+	assert(
+		c4.flags == bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG),
+		"1-byte text change (>=97.5% zeros) must delta encode"
+	)
+
+	Batcher.setDebugGcEnabled(true)
+	local zeroBefore = statsSnapshot().zeroBytes
+	local m5 = buildMessages("cc")
+	for i = 1, TEXT_COUNT do
+		TextBatch:fireClient(p5, m5[i])
+	end
+	local c5 = captures[flush()]
+	Batcher.setDebugGcEnabled(false)
+	assert(c5.flags == RELIABLE_TRACKED_FLAG, "debug text <97.5% zeros must choose raw")
+
+	assert(Batcher.decodeClientReliablePayload(p5, c1.bytes) == true, "text frame 1 decode rejected")
+	assert(Batcher.decodeClientReliablePayload(p5, c2.bytes) == true, "text frame 2 decode rejected")
+	assert(Batcher.decodeClientReliablePayload(p5, c3.bytes) == true, "text frame 3 decode rejected")
+	assert(Batcher.decodeClientReliablePayload(p5, c4.bytes) == true, "text frame 4 decode rejected")
+	local exactZeros = 0
+	for off = 2, buffer.len(c5.bytes) - 1 do
+		if bit32.bxor(buffer.readu8(c5.bytes, off), buffer.readu8(c4.bytes, off)) == 0 then
+			exactZeros += 1
+		end
+	end
+	assert(
+		statsSnapshot().zeroBytes - zeroBefore == exactZeros,
+		`debug zero count mismatch: got {statsSnapshot().zeroBytes - zeroBefore} expected {exactZeros}`
+	)
+	assert(Batcher.decodeClientReliablePayload(p5, c5.bytes) == true, "text frame 5 decode rejected")
+
+	local dec2 = decodeMessages(c2.bytes, p5, c1.packetId)
+	local dec3 = decodeMessages(c3.bytes, p5, c1.packetId)
+	local dec4 = decodeMessages(c4.bytes, p5, c1.packetId)
+	local dec5 = decodeMessages(c5.bytes, p5, c1.packetId)
+	for i = 1, TEXT_COUNT do
+		assert(dec2[i] == m2[i].msg, `text frame 2 index {i} mismatch`)
+		assert(dec3[i] == m2[i].msg, `text frame 3 index {i} mismatch`)
+		assert(dec4[i] == m4[i].msg, `text frame 4 index {i} mismatch`)
+		assert(dec5[i] == m5[i].msg, `text frame 5 index {i} mismatch`)
+	end
+end
+
 print("batcher delta tests pass")
