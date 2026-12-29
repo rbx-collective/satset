@@ -5,64 +5,66 @@ on:
     branches: [main]
     paths:
       - "**.luau"
+      - "rokit.toml"
+      - "stylua.toml"
+      - ".styluaignore"
+      - "selene.toml"
+      - ".luaurc"
+      - "default.project.json"
       - ".github/workflows/build.yml"
   pull_request:
     branches: [main]
     paths:
       - "**.luau"
+      - "rokit.toml"
+      - "stylua.toml"
+      - ".styluaignore"
+      - "selene.toml"
+      - ".luaurc"
+      - "default.project.json"
+      - ".github/workflows/build.yml"
 
 jobs:
   format-and-lint:
     name: Format & Lint Code
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Rokit
-        uses: CompeyDev/setup-rokit@v0.1.2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        uses: CompeyDev/setup-rokit@v0.2.2
 
-      - name: Auto-format code with StyLua
+      - name: Verify StyLua formatting
         run: |
-          echo "Running StyLua auto-formatting..."
-          stylua .
-
-          # Check if there are any changes
-          if ! git diff --quiet; then
-            echo "Code formatting changes detected"
-            git config --local user.email "action@github.com"
-            git config --local user.name "GitHub Action"
-            git add .
-            git commit -m "style: auto-format code with StyLua [skip ci]"
-
-            # Only push if this is a push event (not PR)
-            if [ "${{ github.event_name }}" == "push" ]; then
-              git push
-              echo "Auto-formatted code pushed to repository"
-            else
-              echo "Code formatting changes detected in PR (not auto-pushed)"
-            fi
-          else
-            echo "Code is already properly formatted"
-          fi
+          echo "Verifying code formatting..."
+          stylua --check .
 
       - name: Run Selene (Static Analysis)
         run: |
           echo "Running Selene static analysis..."
           selene . --display-style=quiet
 
-      - name: Verify StyLua formatting (post auto-format)
+      - name: Run Lune test suite
         run: |
-          echo "Verifying code formatting..."
-          stylua --check .
+          for test_file in \
+            tests/transport.luau \
+            tests/group-fanout.luau \
+            tests/listeners.luau \
+            tests/schema.luau \
+            tests/batcher-delta.luau \
+            tests/connection.luau \
+            tests/channel-server.luau \
+            tests/channel-client.luau \
+            tests/wire-golden.luau; do
+            echo "Running $test_file..."
+            lune run "$test_file"
+          done
 
       - name: Enforce commit message format & disallow emoji (main only)
         if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.base_ref == 'main') }}
@@ -107,7 +109,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
