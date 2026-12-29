@@ -16,6 +16,9 @@ export type Type<T> = {
 	getSize: (value: T) -> number,
 	isFixed: boolean,
 	compressionProfile: CompressionProfile?,
+	-- optional cursor-advancing hooks avoid a second getSize pass on variable fields
+	readSpan: ((b: buffer, cursor: number) -> (T, number))?,
+	writeSpan: ((b: buffer, cursor: number, value: T) -> number)?,
 }
 
 local Types = {}
@@ -147,19 +150,48 @@ Types.u4 = {
 
 -- [ Variable Size Types ]
 
+local function readString8Span(b: buffer, cursor: number): (string, number)
+	local len = buffer.readu8(b, cursor)
+	local nextPos = cursor + 1
+	if nextPos + len > buffer.len(b) then
+		return "", nextPos
+	end
+	return buffer.readstring(b, nextPos, len), nextPos + len
+end
+
+local function writeString8Span(b: buffer, cursor: number, value: string): number
+	local len = #value
+	buffer.writeu8(b, cursor, len)
+	buffer.writestring(b, cursor + 1, value, len)
+	return cursor + 1 + len
+end
+
+local function readString16Span(b: buffer, cursor: number): (string, number)
+	local len = buffer.readu16(b, cursor)
+	local nextPos = cursor + 2
+	if nextPos + len > buffer.len(b) then
+		return "", nextPos
+	end
+	return buffer.readstring(b, nextPos, len), nextPos + len
+end
+
+local function writeString16Span(b: buffer, cursor: number, value: string): number
+	local len = #value
+	buffer.writeu16(b, cursor, len)
+	buffer.writestring(b, cursor + 2, value, len)
+	return cursor + 2 + len
+end
+
 Types.string8 = {
 	read = function(b: buffer, cursor: number)
-		local len = buffer.readu8(b, cursor)
-		if cursor + 1 + len > buffer.len(b) then
-			return ""
-		end
-		return buffer.readstring(b, cursor + 1, len)
+		local str = readString8Span(b, cursor)
+		return str
 	end,
 	write = function(b: buffer, cursor: number, value: string)
-		local len = #value
-		buffer.writeu8(b, cursor, len)
-		buffer.writestring(b, cursor + 1, value, len)
+		writeString8Span(b, cursor, value)
 	end,
+	readSpan = readString8Span,
+	writeSpan = writeString8Span,
 	size = 1,
 	getSize = function(value: string)
 		return 1 + #value
@@ -170,17 +202,14 @@ Types.string8 = {
 
 Types.string16 = {
 	read = function(b: buffer, cursor: number)
-		local len = buffer.readu16(b, cursor)
-		if cursor + 2 + len > buffer.len(b) then
-			return ""
-		end
-		return buffer.readstring(b, cursor + 2, len)
+		local str = readString16Span(b, cursor)
+		return str
 	end,
 	write = function(b: buffer, cursor: number, value: string)
-		local len = #value
-		buffer.writeu16(b, cursor, len)
-		buffer.writestring(b, cursor + 2, value, len)
+		writeString16Span(b, cursor, value)
 	end,
+	readSpan = readString16Span,
+	writeSpan = writeString16Span,
 	size = 2,
 	getSize = function(value: string)
 		return 2 + #value
@@ -626,6 +655,83 @@ function Types.optional(innerType: Type<any>): Type<any>
 	}
 end
 
+local function readString8ArraySpan(b: buffer, cursor: number): ({ any }, number)
+	local bufLen = buffer.len(b)
+	local len = buffer.readu16(b, cursor)
+	local maxPossible = math.floor((bufLen - cursor - 2) / 2)
+	len = math.min(len, math.max(maxPossible, 0))
+	local arr, pos = table.create(len), cursor + 2
+	for i = 1, len do
+		local nextPos = pos + 2
+		if nextPos > bufLen then
+			-- return cursor + 2 to match cursor + getSize({}) on truncation
+			return {}, cursor + 2
+		end
+		local strLen = buffer.readu16(b, pos)
+		local endPos = nextPos + strLen
+		if strLen > 255 or endPos > bufLen then
+			return {}, cursor + 2
+		end
+		arr[i] = buffer.readstring(b, nextPos, strLen)
+		pos = endPos
+	end
+	return arr, pos
+end
+
+local function writeString8ArraySpan(b: buffer, cursor: number, value: { any }): number
+	local len = #value
+	buffer.writeu16(b, cursor, len)
+	local pos = cursor + 2
+	for i = 1, len do
+		local str = value[i]
+		local strLen = #str
+		-- branch avoids a per-element C assert call on valid strings
+		if strLen > 255 then
+			error("string8 values cannot exceed 255 bytes", 2)
+		end
+		buffer.writeu16(b, pos, strLen)
+		buffer.writestring(b, pos + 2, str, strLen)
+		pos += 2 + strLen
+	end
+	return pos
+end
+
+local function readString16ArraySpan(b: buffer, cursor: number): ({ any }, number)
+	local bufLen = buffer.len(b)
+	local len = buffer.readu16(b, cursor)
+	local maxPossible = math.floor((bufLen - cursor - 2) / 2)
+	len = math.min(len, math.max(maxPossible, 0))
+	local arr, pos = table.create(len), cursor + 2
+	for i = 1, len do
+		local nextPos = pos + 2
+		if nextPos > bufLen then
+			return {}, cursor + 2
+		end
+		local strLen = buffer.readu16(b, pos)
+		local endPos = nextPos + strLen
+		if endPos > bufLen then
+			return {}, cursor + 2
+		end
+		arr[i] = buffer.readstring(b, nextPos, strLen)
+		pos = endPos
+	end
+	return arr, pos
+end
+
+local function writeString16ArraySpan(b: buffer, cursor: number, value: { any }): number
+	local len = #value
+	buffer.writeu16(b, cursor, len)
+	local pos = cursor + 2
+	for i = 1, len do
+		local str = value[i]
+		local strLen = #str
+		buffer.writeu16(b, pos, strLen)
+		buffer.writestring(b, pos + 2, str, strLen)
+		pos += 2 + strLen
+	end
+	return pos
+end
+
 function Types.array(elementType: Type<any>): Type<{ any }>
 	-- [ Fast-Path Unrolling for Common Primitives ]
 	-- Eliminates thousands of per-element function call overheads by inlining buffer operations
@@ -892,37 +998,14 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 	elseif elementType == Types.string8 then
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = math.floor((bufLen - cursor - 2) / 2)
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				for i = 1, len do
-					if pos + 2 > bufLen then
-						return {}
-					end
-					local strLen = buffer.readu16(b, pos)
-					if strLen > 255 or pos + 2 + strLen > bufLen then
-						return {}
-					end
-					arr[i] = buffer.readstring(b, pos + 2, strLen)
-					pos += 2 + strLen
-				end
+				local arr = readString8ArraySpan(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				for i = 1, len do
-					local str = value[i]
-					local strLen = #str
-					assert(strLen <= 255, "string8 values cannot exceed 255 bytes")
-					buffer.writeu16(b, pos, strLen)
-					buffer.writestring(b, pos + 2, str, strLen)
-					pos += 2 + strLen
-				end
+				writeString8ArraySpan(b, cursor, value)
 			end,
+			readSpan = readString8ArraySpan,
+			writeSpan = writeString8ArraySpan,
 			size = 2,
 			getSize = function(value: { any })
 				local total = 2
@@ -937,30 +1020,14 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 	elseif elementType == Types.string16 then
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = bufLen - cursor - 2
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				for i = 1, len do
-					local strLen = buffer.readu16(b, pos)
-					arr[i] = buffer.readstring(b, pos + 2, strLen)
-					pos += 2 + strLen
-				end
+				local arr = readString16ArraySpan(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				for i = 1, len do
-					local str = value[i]
-					local strLen = #str
-					buffer.writeu16(b, pos, strLen)
-					buffer.writestring(b, pos + 2, str, strLen)
-					pos += 2 + strLen
-				end
+				writeString16ArraySpan(b, cursor, value)
 			end,
+			readSpan = readString16ArraySpan,
+			writeSpan = writeString16ArraySpan,
 			size = 2,
 			getSize = function(value: { any })
 				local total = 2

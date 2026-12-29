@@ -529,4 +529,510 @@ do
 	assert(#emptyPayloadOut == 0, "bool array must cap count header to 0 when no payload bytes remain")
 end
 
+do
+	-- fixed tableDecoder arities 0, 1 (u8 and u16), 2, 3, and 4+ (all primitive opcodes + custom fixed)
+	local emptyBuf = buffer.create(4)
+	local eLen = Serializer.encodeInto(emptySchema, {}, emptyBuf, 2)
+	assert(eLen == 0, "empty schema encodeInto must return 0")
+	local eData, eConsumed = Serializer.decodeToTable(emptySchema, emptyBuf, 2)
+	assert(eData ~= nil and eConsumed == 0, "empty schema non-zero offset decode failed")
+	local eNeg, eNegLen = Serializer.decodeToTable(emptySchema, emptyBuf, -1)
+	assert(eNeg == nil and eNegLen == 0, "empty schema negative offset must fail")
+	local eOob, eOobLen = Serializer.decodeToTable(emptySchema, emptyBuf, 5)
+	assert(eOob == nil and eOobLen == 0, "empty schema past-end offset must fail")
+
+	local singleU8 = SchemaCompiler.compile({ value = Types.u8 })
+	local u8Buf = buffer.create(5)
+	assert(Serializer.encodeInto(singleU8, { value = 217 }, u8Buf, 3) == 1, "single u8 encodeInto length mismatch")
+	local u8Decoded, u8Consumed = Serializer.decodeToTable(singleU8, u8Buf, 3)
+	assert(u8Decoded and u8Decoded.value == 217 and u8Consumed == 1, "single u8 non-zero offset decode failed")
+	local u8CbHit = false
+	local u8CbRet, u8CbConsumed = Serializer.decodeFrom(singleU8, u8Buf, 3, function(v)
+		u8CbHit = true
+		assert(v == 217, "single u8 callback value mismatch")
+	end)
+	assert(u8CbHit and u8CbRet == nil and u8CbConsumed == 1, "single u8 callback decode failed")
+	local u8NoCb, u8NoCbLen = Serializer.decodeFrom(singleU8, u8Buf, 3)
+	assert(u8NoCb and u8NoCb.value == 217 and u8NoCbLen == 1, "single u8 decodeFrom without callback failed")
+	local u8Neg, u8NegLen = Serializer.decodeToTable(singleU8, u8Buf, -1)
+	assert(u8Neg == nil and u8NegLen == 0, "single u8 negative offset must fail")
+	local u8Short, u8ShortLen = Serializer.decodeToTable(singleU8, buffer.create(0), 0)
+	assert(u8Short == nil and u8ShortLen == 0, "single u8 truncated buffer must fail")
+
+	local singleU16Buf = buffer.create(6)
+	assert(Serializer.encodeInto(singleField, { tag = 43210 }, singleU16Buf, 2) == 2, "single u16 encodeInto mismatch")
+	local singleU16Out, singleU16Len = Serializer.decodeToTable(singleField, singleU16Buf, 2)
+	assert(singleU16Out and singleU16Out.tag == 43210 and singleU16Len == 2, "single u16 decode failed")
+	local singleU16Neg, singleU16NegLen = Serializer.decodeToTable(singleField, singleU16Buf, -1)
+	assert(singleU16Neg == nil and singleU16NegLen == 0, "single u16 negative offset must fail")
+	local singleU16Trunc, singleU16TruncLen = Serializer.decodeToTable(singleField, buffer.create(1), 0)
+	assert(singleU16Trunc == nil and singleU16TruncLen == 0, "single u16 truncated buffer must fail")
+
+	local twoField = SchemaCompiler.compile({ a = Types.u8, b = Types.u16 })
+	local twoBuf = buffer.create(8)
+	assert(Serializer.encodeInto(twoField, { a = 9, b = 513 }, twoBuf, 3) == 3, "two-field encodeInto mismatch")
+	local twoOut, twoLen = Serializer.decodeToTable(twoField, twoBuf, 3)
+	assert(twoOut and twoOut.a == 9 and twoOut.b == 513 and twoLen == 3, "two-field decode failed")
+	local twoNeg, twoNegLen = Serializer.decodeToTable(twoField, twoBuf, -1)
+	assert(twoNeg == nil and twoNegLen == 0, "two-field negative offset must fail")
+	local twoTrunc, twoTruncLen = Serializer.decodeToTable(twoField, twoBuf, 6)
+	assert(twoTrunc == nil and twoTruncLen == 0, "two-field truncated offset must fail")
+
+	local combatBuf = buffer.create(10)
+	assert(
+		Serializer.encodeInto(combatSchema, { hp = 77, mana = 512, shield = 33 }, combatBuf, 4) == 4,
+		"three-field encodeInto mismatch"
+	)
+	local combatOut, combatLen = Serializer.decodeToTable(combatSchema, combatBuf, 4)
+	assert(
+		combatOut and combatOut.hp == 77 and combatOut.mana == 512 and combatOut.shield == 33 and combatLen == 4,
+		"three-field decode failed"
+	)
+	local combatNeg, combatNegLen = Serializer.decodeToTable(combatSchema, combatBuf, -1)
+	assert(combatNeg == nil and combatNegLen == 0, "three-field negative offset must fail")
+	local combatCbNeg, combatCbNegLen = Serializer.decodeFrom(combatSchema, combatBuf, -1, function()
+		error("callback must not run on negative offset")
+	end)
+	assert(combatCbNeg == nil and combatCbNegLen == 0, "three-field callback negative offset must fail")
+
+	local allFixedSchema = SchemaCompiler.compile({
+		f_u8 = Types.u8,
+		f_u16 = Types.u16,
+		f_u32 = Types.u32,
+		f_i8 = Types.i8,
+		f_i16 = Types.i16,
+		f_i32 = Types.i32,
+		f_bool = Types.bool,
+		f_f32 = Types.f32,
+		f_pos = Types.Vector3F16,
+	})
+	assert(allFixedSchema.fixedSize == 25, "all-fixed schema size mismatch")
+	local allFixedData = {
+		f_u8 = 250,
+		f_u16 = 60000,
+		f_u32 = 3000000000,
+		f_i8 = -99,
+		f_i16 = -20000,
+		f_i32 = -1500000000,
+		f_bool = true,
+		f_f32 = 12.25,
+		f_pos = Vector3.new(1.5, -2.5, 3.0),
+	}
+	local allFixedBuf = buffer.create(30)
+	assert(
+		Serializer.encodeInto(allFixedSchema, allFixedData, allFixedBuf, 3) == 25,
+		"all-fixed encodeInto length mismatch"
+	)
+	local allFixedOut, allFixedLen = Serializer.decodeToTable(allFixedSchema, allFixedBuf, 3)
+	assert(allFixedOut and allFixedLen == 25, "all-fixed decode length mismatch")
+	assert(
+		allFixedOut.f_u8 == 250
+			and allFixedOut.f_u16 == 60000
+			and allFixedOut.f_u32 == 3000000000
+			and allFixedOut.f_i8 == -99
+			and allFixedOut.f_i16 == -20000
+			and allFixedOut.f_i32 == -1500000000
+			and allFixedOut.f_bool == true
+			and approx(allFixedOut.f_f32, 12.25)
+			and approx(allFixedOut.f_pos.X, 1.5)
+			and approx(allFixedOut.f_pos.Y, -2.5)
+			and approx(allFixedOut.f_pos.Z, 3.0),
+		"all-fixed roundtrip value mismatch"
+	)
+	local allFixedCbHit = false
+	Serializer.decodeFrom(
+		allFixedSchema,
+		allFixedBuf,
+		3,
+		function(bVal, f32Val, i16Val, i32Val, i8Val, posVal, u16Val, u32Val, u8Val)
+			allFixedCbHit = true
+			assert(
+				bVal == true
+					and approx(f32Val, 12.25)
+					and i16Val == -20000
+					and i32Val == -1500000000
+					and i8Val == -99
+					and approx(posVal.Z, 3.0)
+					and u16Val == 60000
+					and u32Val == 3000000000
+					and u8Val == 250,
+				"all-fixed callback parity mismatch"
+			)
+		end
+	)
+	assert(allFixedCbHit, "all-fixed callback did not run")
+	local allFixedTrunc, allFixedTruncLen = Serializer.decodeToTable(allFixedSchema, allFixedBuf, 8)
+	assert(allFixedTrunc == nil and allFixedTruncLen == 0, "all-fixed truncated buffer must fail")
+	local allFixedNeg, allFixedNegLen = Serializer.decodeToTable(allFixedSchema, allFixedBuf, -1)
+	assert(allFixedNeg == nil and allFixedNegLen == 0, "all-fixed negative offset must fail")
+
+	-- 1-field dynamic specializations
+	local s8Schema = SchemaCompiler.compile({ s = Types.string8 })
+	for _, sample in { "", "hello" } do
+		local sz = Serializer.calculateSize(s8Schema, { s = sample })
+		local b = buffer.create(sz + 3)
+		assert(Serializer.encodeInto(s8Schema, { s = sample }, b, 3) == sz, "string8 encodeInto size mismatch")
+		local out, consumed = Serializer.decodeToTable(s8Schema, b, 3)
+		assert(out and out.s == sample and consumed == sz, "string8 decode mismatch")
+	end
+	local s8Empty, s8EmptyLen = Serializer.decodeToTable(s8Schema, buffer.create(0), 0)
+	assert(s8Empty == nil and s8EmptyLen == 0, "string8 empty buffer must fail")
+	local s8Neg, s8NegLen = Serializer.decodeToTable(s8Schema, buffer.create(4), -1)
+	assert(s8Neg == nil and s8NegLen == 0, "string8 negative offset must fail")
+	local s8TruncBuf = buffer.create(2)
+	buffer.writeu8(s8TruncBuf, 0, 10)
+	local s8Trunc, s8TruncLen = Serializer.decodeToTable(s8Schema, s8TruncBuf, 0)
+	assert(s8Trunc and s8Trunc.s == "" and s8TruncLen == 1, "string8 truncated body mismatch")
+
+	local s16Schema = SchemaCompiler.compile({ s = Types.string16 })
+	for _, sample in { "", "satset-string16" } do
+		local sz = Serializer.calculateSize(s16Schema, { s = sample })
+		local b = buffer.create(sz + 2)
+		assert(Serializer.encodeInto(s16Schema, { s = sample }, b, 2) == sz, "string16 encodeInto size mismatch")
+		local out, consumed = Serializer.decodeToTable(s16Schema, b, 2)
+		assert(out and out.s == sample and consumed == sz, "string16 decode mismatch")
+	end
+	local s16Short, s16ShortLen = Serializer.decodeToTable(s16Schema, buffer.create(1), 0)
+	assert(s16Short == nil and s16ShortLen == 0, "string16 1-byte buffer must fail")
+	local s16TruncBuf = buffer.create(4)
+	buffer.writeu16(s16TruncBuf, 0, 20)
+	local s16Trunc, s16TruncLen = Serializer.decodeToTable(s16Schema, s16TruncBuf, 0)
+	assert(s16Trunc and s16Trunc.s == "" and s16TruncLen == 2, "string16 truncated body mismatch")
+
+	local s8ArrSchema = SchemaCompiler.compile({ value = Types.array(Types.string8) })
+	local maxStr255 = string.rep("a", 255)
+	for _, arr in { {}, { "alpha", "", maxStr255 } } do
+		local sz = Serializer.calculateSize(s8ArrSchema, { value = arr })
+		local b = buffer.create(sz + 4)
+		assert(
+			Serializer.encodeInto(s8ArrSchema, { value = arr }, b, 4) == sz,
+			"string8 array encodeInto size mismatch"
+		)
+		local out, consumed = Serializer.decodeToTable(s8ArrSchema, b, 4)
+		assert(out and consumed == sz and #out.value == #arr, "string8 array decode mismatch")
+		for i = 1, #arr do
+			assert(out.value[i] == arr[i], `string8 array element {i} mismatch`)
+		end
+	end
+	local tooLong = { string.rep("x", 256) }
+	local okDirect, errDirect = pcall(function()
+		local b = buffer.create(strArray.getSize(tooLong))
+		strArray.write(b, 0, tooLong)
+	end)
+	assert(
+		not okDirect and string.find(tostring(errDirect), "string8 values cannot exceed 255 bytes", 1, true) ~= nil,
+		"direct string8 array write must reject 256-byte string"
+	)
+	local okEnc, errEnc = pcall(function()
+		Serializer.encode(s8ArrSchema, { value = tooLong })
+	end)
+	assert(
+		not okEnc and string.find(tostring(errEnc), "string8 values cannot exceed 255 bytes", 1, true) ~= nil,
+		"Serializer.encode must reject 256-byte string8 array element"
+	)
+	local s8ArrTrunc = buffer.create(6)
+	buffer.writeu16(s8ArrTrunc, 0, 2)
+	buffer.writeu16(s8ArrTrunc, 2, 1)
+	buffer.writeu8(s8ArrTrunc, 4, string.byte("a"))
+	local s8ArrTruncOut, s8ArrTruncLen = Serializer.decodeToTable(s8ArrSchema, s8ArrTrunc, 0)
+	assert(s8ArrTruncOut and #s8ArrTruncOut.value == 0 and s8ArrTruncLen == 2, "string8 array truncated header failed")
+	local s8ArrEmptyTrunc = buffer.create(3)
+	buffer.writeu16(s8ArrEmptyTrunc, 0, 1)
+	local s8ArrEmptyOut, s8ArrEmptyLen = Serializer.decodeToTable(s8ArrSchema, s8ArrEmptyTrunc, 0)
+	assert(
+		s8ArrEmptyOut and #s8ArrEmptyOut.value == 0 and s8ArrEmptyLen == 2,
+		"string8 array short clamp header failed"
+	)
+	local s8ArrOver = buffer.create(4)
+	buffer.writeu16(s8ArrOver, 0, 1)
+	buffer.writeu16(s8ArrOver, 2, 256)
+	local s8ArrOverOut, s8ArrOverLen = Serializer.decodeToTable(s8ArrSchema, s8ArrOver, 0)
+	assert(s8ArrOverOut and #s8ArrOverOut.value == 0 and s8ArrOverLen == 2, "string8 array strLen > 255 must abort")
+
+	local s16ArrSchema = SchemaCompiler.compile({ value = Types.array(Types.string16) })
+	for _, arr in { {}, { "one", "", "three" } } do
+		local sz = Serializer.calculateSize(s16ArrSchema, { value = arr })
+		local b = buffer.create(sz + 3)
+		assert(
+			Serializer.encodeInto(s16ArrSchema, { value = arr }, b, 3) == sz,
+			"string16 array encodeInto size mismatch"
+		)
+		local out, consumed = Serializer.decodeToTable(s16ArrSchema, b, 3)
+		assert(out and consumed == sz and #out.value == #arr, "string16 array decode mismatch")
+		for i = 1, #arr do
+			assert(out.value[i] == arr[i], `string16 array element {i} mismatch`)
+		end
+	end
+	local s16ArrTrunc = buffer.create(5)
+	buffer.writeu16(s16ArrTrunc, 0, 1)
+	buffer.writeu16(s16ArrTrunc, 2, 99)
+	local s16ArrTruncOut, s16ArrTruncLen = Serializer.decodeToTable(s16ArrSchema, s16ArrTrunc, 0)
+	assert(s16ArrTruncOut and #s16ArrTruncOut.value == 0 and s16ArrTruncLen == 2, "string16 array truncation failed")
+
+	-- single-field dynamic without readSpan/writeSpan
+	local u8ArrSchema = SchemaCompiler.compile({ value = Types.array(Types.u8) })
+	local u8ArrSz = Serializer.calculateSize(u8ArrSchema, { value = { 1, 2, 3, 4 } })
+	local u8ArrBuf = buffer.create(u8ArrSz)
+	assert(Serializer.encodeInto(u8ArrSchema, { value = { 1, 2, 3, 4 } }, u8ArrBuf, 0) == u8ArrSz, "u8 array enc size")
+	local u8ArrOut, u8ArrConsumed = Serializer.decodeToTable(u8ArrSchema, u8ArrBuf, 0)
+	assert(u8ArrOut and u8ArrConsumed == u8ArrSz and #u8ArrOut.value == 4 and u8ArrOut.value[4] == 4, "u8 array dec")
+
+	local customVarType: Types.Type<string> = {
+		read = function(b: buffer, cursor: number)
+			local n = buffer.readu8(b, cursor)
+			return buffer.readstring(b, cursor + 1, n)
+		end,
+		write = function(b: buffer, cursor: number, v: string)
+			buffer.writeu8(b, cursor, #v)
+			buffer.writestring(b, cursor + 1, v, #v)
+		end,
+		size = 1,
+		getSize = function(v: string)
+			return 1 + #v
+		end,
+		isFixed = false,
+	}
+	local customVarSchema = SchemaCompiler.compile({ payload = customVarType })
+	local cvBuf = Serializer.encode(customVarSchema, { payload = "raw" })
+	local cvOut, cvLen = Serializer.decodeToTable(customVarSchema, cvBuf, 0)
+	assert(cvOut and cvOut.payload == "raw" and cvLen == 4, "custom var without span hooks failed")
+
+	-- multi-field dynamic Mixed-shaped schema and exhaustive truncation prefixes
+	local mixedSchema = SchemaCompiler.compile({
+		id = Types.u8,
+		health = Types.u8,
+		position = Types.Vector3F16,
+		velocity = Types.Vector3F16,
+		name = Types.string8,
+		isRunning = Types.bool,
+		animation = Types.u8,
+		team = Types.u8,
+	})
+	local mixedPayload = {
+		id = 7,
+		health = 95,
+		position = Vector3.new(10.5, -2.0, 3.25),
+		velocity = Vector3.new(0.5, 0.0, -1.5),
+		name = "Player_001",
+		isRunning = true,
+		animation = 4,
+		team = 2,
+	}
+	local mixedSz = Serializer.calculateSize(mixedSchema, mixedPayload)
+	local mixedBuf = buffer.create(mixedSz + 5)
+	assert(Serializer.encodeInto(mixedSchema, mixedPayload, mixedBuf, 5) == mixedSz, "mixed encodeInto size mismatch")
+	local mixedOut, mixedConsumed = Serializer.decodeToTable(mixedSchema, mixedBuf, 5)
+	assert(mixedOut and mixedConsumed == mixedSz, "mixed decode size mismatch")
+	assert(
+		mixedOut.id == 7
+			and mixedOut.health == 95
+			and mixedOut.name == "Player_001"
+			and mixedOut.isRunning == true
+			and mixedOut.animation == 4
+			and mixedOut.team == 2
+			and approx(mixedOut.position.X, 10.5)
+			and approx(mixedOut.velocity.Z, -1.5),
+		"mixed roundtrip mismatch"
+	)
+	local mixedPacked = Serializer.encode(mixedSchema, mixedPayload)
+	for prefixLen = 0, mixedSz - 1 do
+		local prefix = buffer.create(prefixLen)
+		if prefixLen > 0 then
+			buffer.copy(prefix, 0, mixedPacked, 0, prefixLen)
+		end
+		local okPrefix, pOut, pConsumed = pcall(Serializer.decodeToTable, mixedSchema, prefix, 0)
+		assert(okPrefix, `mixed truncation prefix {prefixLen} threw an error`)
+		assert(pOut == nil or (pConsumed >= 0 and pConsumed <= prefixLen), `mixed prefix {prefixLen} bounds mismatch`)
+	end
+
+	-- 2-var-field size calculator branch
+	local twoVarSchema = SchemaCompiler.compile({
+		id = Types.u16,
+		a = Types.string8,
+		b = Types.string16,
+	})
+	local twoVarPayload = { id = 12, a = "hi", b = "world" }
+	local twoVarSz = Serializer.calculateSize(twoVarSchema, twoVarPayload)
+	assert(twoVarSz == 12, "two-var sizeCalculator mismatch")
+	local twoVarBuf = Serializer.encode(twoVarSchema, twoVarPayload)
+	local twoVarOut, twoVarLen = Serializer.decodeToTable(twoVarSchema, twoVarBuf, 0)
+	assert(
+		twoVarOut and twoVarLen == 12 and twoVarOut.id == 12 and twoVarOut.a == "hi" and twoVarOut.b == "world",
+		"two-var roundtrip mismatch"
+	)
+
+	-- full opcode matrix + table.clone template immutability with optional nil + dynamic callback
+	local fullDynSchema = SchemaCompiler.compile({
+		a_u8 = Types.u8,
+		b_u16 = Types.u16,
+		c_u32 = Types.u32,
+		d_i8 = Types.i8,
+		e_i16 = Types.i16,
+		f_i32 = Types.i32,
+		g_bool = Types.bool,
+		h_s8 = Types.string8,
+		i_s16 = Types.string16,
+		j_f32 = Types.f32,
+		k_opt = Types.optional(Types.u16),
+		l_tags = Types.array(Types.string8),
+	})
+	local fullNilPayload = {
+		a_u8 = 11,
+		b_u16 = 2222,
+		c_u32 = 333333,
+		d_i8 = -12,
+		e_i16 = -4567,
+		f_i32 = -890123,
+		g_bool = false,
+		h_s8 = "short",
+		i_s16 = "longer",
+		j_f32 = 3.5,
+		k_opt = nil,
+		l_tags = { "one", "two" },
+	}
+	local fullNilSz = Serializer.calculateSize(fullDynSchema, fullNilPayload)
+	local fullNilBuf = buffer.create(fullNilSz)
+	assert(Serializer.encodeInto(fullDynSchema, fullNilPayload, fullNilBuf, 0) == fullNilSz, "full dyn nil enc size")
+	local fullNilOut, fullNilConsumed = Serializer.decodeToTable(fullDynSchema, fullNilBuf, 0)
+	assert(fullNilOut and fullNilConsumed == fullNilSz, "full dyn nil dec size")
+	assert(fullNilOut.k_opt == nil, "full dyn optional nil must decode as nil")
+	for k in pairs(fullNilOut) do
+		assert(k ~= "k_opt", "nil optional key must not appear in pairs iteration")
+	end
+	assert(
+		fullNilOut.a_u8 == 11
+			and fullNilOut.b_u16 == 2222
+			and fullNilOut.c_u32 == 333333
+			and fullNilOut.d_i8 == -12
+			and fullNilOut.e_i16 == -4567
+			and fullNilOut.f_i32 == -890123
+			and fullNilOut.g_bool == false
+			and fullNilOut.h_s8 == "short"
+			and fullNilOut.i_s16 == "longer"
+			and approx(fullNilOut.j_f32, 3.5)
+			and #fullNilOut.l_tags == 2
+			and fullNilOut.l_tags[2] == "two",
+		"full dyn nil value mismatch"
+	)
+
+	local fullSetPayload = table.clone(fullNilPayload)
+	fullSetPayload.k_opt = 777
+	fullSetPayload.g_bool = true
+	local fullSetBuf = Serializer.encode(fullDynSchema, fullSetPayload)
+	local fullSetOut, fullSetConsumed = Serializer.decodeToTable(fullDynSchema, fullSetBuf, 0)
+	assert(
+		fullSetOut
+			and fullSetConsumed == buffer.len(fullSetBuf)
+			and fullSetOut.k_opt == 777
+			and fullSetOut.g_bool == true,
+		"full dyn optional set after nil decode failed"
+	)
+	local dynCbHit = false
+	local dynCbRet, dynCbLen = Serializer.decodeFrom(
+		fullDynSchema,
+		fullSetBuf,
+		0,
+		function(a_u8, b_u16, c_u32, d_i8, e_i16, f_i32, g_bool, h_s8, i_s16, j_f32, k_opt, l_tags)
+			dynCbHit = true
+			assert(
+				a_u8 == 11
+					and b_u16 == 2222
+					and c_u32 == 333333
+					and d_i8 == -12
+					and e_i16 == -4567
+					and f_i32 == -890123
+					and g_bool == true
+					and h_s8 == "short"
+					and i_s16 == "longer"
+					and approx(j_f32, 3.5)
+					and k_opt == 777
+					and #l_tags == 2,
+				"dynamic decodeFrom callback value mismatch"
+			)
+		end
+	)
+	assert(dynCbHit and dynCbRet == nil and dynCbLen == buffer.len(fullSetBuf), "dynamic decodeFrom callback failed")
+
+	-- NaN offset and negative mid-loop cursor must fail closed like Sanitizer.checkBounds
+	local s8Nan, s8NanLen = Serializer.decodeToTable(s8Schema, buffer.create(4), 0 / 0)
+	assert(s8Nan == nil and s8NanLen == 0, "dynamic 1-field NaN offset must fail closed")
+	local mixedNan, mixedNanLen = Serializer.decodeToTable(mixedSchema, mixedBuf, 0 / 0)
+	assert(mixedNan == nil and mixedNanLen == 0, "dynamic multi-field NaN offset must fail closed")
+	local mixedInf, mixedInfLen = Serializer.decodeToTable(mixedSchema, mixedBuf, math.huge)
+	assert(mixedInf == nil and mixedInfLen == 0, "dynamic multi-field inf offset must fail closed")
+
+	local negSpanType: Types.Type<string> = {
+		read = function()
+			return "x"
+		end,
+		write = function() end,
+		readSpan = function()
+			return "x", -1
+		end,
+		size = 1,
+		getSize = function()
+			return -1
+		end,
+		isFixed = false,
+	}
+	local negCursorSchema = SchemaCompiler.compile({ a = negSpanType, b = Types.u8 })
+	local negCurOut, negCurLen = Serializer.decodeToTable(negCursorSchema, buffer.create(4), 0)
+	assert(negCurOut == nil and negCurLen == 0, "negative mid-loop readSpan cursor must fail closed")
+	local negCbOut, negCbLen = Serializer.decodeFrom(negCursorSchema, buffer.create(4), 0, function()
+		error("callback must not run after negative mid-loop cursor")
+	end)
+	assert(negCbOut == nil and negCbLen == 0, "decodeFrom negative mid-loop cursor must fail closed")
+
+	-- fallback paths with compiled hooks stripped
+	local fallbackFixed = table.clone(allFixedSchema)
+	fallbackFixed.encoder = nil
+	fallbackFixed.decoder = nil
+	fallbackFixed.tableDecoder = nil
+	local fbFixedBuf = buffer.create(30)
+	assert(
+		Serializer.encodeInto(fallbackFixed, allFixedData, fbFixedBuf, 0) == 25,
+		"fallback fixed encodeInto mismatch"
+	)
+	local fbFixedOut, fbFixedLen = Serializer.decodeToTable(fallbackFixed, fbFixedBuf, 0)
+	assert(
+		fbFixedOut
+			and fbFixedLen == 25
+			and fbFixedOut.f_u8 == 250
+			and fbFixedOut.f_i32 == -1500000000
+			and fbFixedOut.f_bool == true,
+		"fallback fixed decodeToTable mismatch"
+	)
+
+	local fallbackSchema = table.clone(fullDynSchema)
+	fallbackSchema.tableDecoder = nil
+	fallbackSchema.dynamicEncoder = nil
+	fallbackSchema.sizeCalculator = nil
+	local fbSz = Serializer.calculateSize(fallbackSchema, fullSetPayload)
+	assert(fbSz == buffer.len(fullSetBuf), "fallback calculateSize mismatch")
+	local fbBuf = buffer.create(fbSz + 3)
+	assert(Serializer.encodeInto(fallbackSchema, fullSetPayload, fbBuf, 3) == fbSz, "fallback encodeInto mismatch")
+	local fbNan, fbNanLen = Serializer.decodeToTable(fallbackSchema, fbBuf, 0 / 0)
+	assert(fbNan == nil and fbNanLen == 0, "fallback dynamic NaN offset must fail closed")
+	local fbOut, fbLen = Serializer.decodeToTable(fallbackSchema, fbBuf, 3)
+	assert(
+		fbOut
+			and fbLen == fbSz
+			and fbOut.a_u8 == 11
+			and fbOut.b_u16 == 2222
+			and fbOut.c_u32 == 333333
+			and fbOut.d_i8 == -12
+			and fbOut.e_i16 == -4567
+			and fbOut.f_i32 == -890123
+			and fbOut.g_bool == true
+			and fbOut.h_s8 == "short"
+			and fbOut.i_s16 == "longer"
+			and approx(fbOut.j_f32, 3.5)
+			and fbOut.k_opt == 777
+			and #fbOut.l_tags == 2
+			and fbOut.l_tags[1] == "one"
+			and fbOut.l_tags[2] == "two",
+		"fallback decodeToTable mismatch"
+	)
+end
+
 print("schema tests passed")
