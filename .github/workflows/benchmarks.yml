@@ -1,0 +1,135 @@
+name: Benchmarks
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - src/**
+      - wally.toml
+      - benchmarks/src/shared/PayloadVariants.luau
+      - benchmarks/src/shared/benches/**
+      - benchmarks/src/shared/modes/ion/lib/**
+      - benchmarks/src/shared/modes/blink_gen/**
+      - benchmarks/src/shared/modes/netray_compile_gen/**
+      - benchmarks/src/shared/modes/courier_gen/**
+      - benchmarks/cpu/**
+      - .github/workflows/benchmarks.yml
+  workflow_dispatch:
+    inputs:
+      passes:
+        description: Number of interleaved passes per workload
+        type: string
+        default: "3"
+      frames:
+        description: Measured frames per pass (200 events per frame)
+        type: string
+        default: "30"
+      flag:
+        description: Luau CLI flags (e.g. '--codegen -O2' or '-O2')
+        type: string
+        default: "--codegen -O2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  benchmark:
+    name: Run CPU Benchmarks & Publish Chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Luau CLI 0.751
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/luau-lang/luau/releases/download/0.751/luau-ubuntu.zip" -o /tmp/luau-ubuntu.zip
+          unzip -q -o /tmp/luau-ubuntu.zip -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/luau"
+          rm -f /tmp/luau-ubuntu.zip
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "LUAU_VERSION=0.751" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --disable-pip-version-check --quiet matplotlib numpy pillow zstandard
+
+      - name: Verify headless benchmark round-trip
+        env:
+          FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
+        run: python3 benchmarks/cpu/benchmark.py --verify --flag "$FLAG"
+
+      - name: Run headless CPU benchmark suite and render chart
+        env:
+          PASSES: ${{ github.event.inputs.passes || '3' }}
+          FRAMES: ${{ github.event.inputs.frames || '30' }}
+          FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
+        run: python3 benchmarks/cpu/benchmark.py --passes "$PASSES" --frames "$FRAMES" --flag "$FLAG" --out-dir /tmp/satset-cpu-bench
+
+      - name: Upload CPU benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpu-benchmark-results
+          path: |
+            /tmp/satset-cpu-bench/cpu-benchmarks.png
+            /tmp/satset-cpu-bench/cpu-benchmark.json
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish CPU chart and JSON to assets branch
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          files=(
+            cpu-benchmarks.png
+            cpu-benchmark.json
+          )
+
+          if git fetch --depth=1 origin assets 2>/dev/null; then
+            changed=0
+            for f in "${files[@]}"; do
+              if ! git cat-file -p "FETCH_HEAD:$f" 2>/dev/null | cmp -s - "/tmp/satset-cpu-bench/$f"; then
+                changed=1
+                break
+              fi
+            done
+            if [ "$changed" -eq 0 ]; then
+              echo "All CPU assets unchanged on assets branch; nothing to publish."
+              exit 0
+            fi
+          fi
+
+          tree_entries=""
+          for f in "${files[@]}"; do
+            blob=$(git hash-object -w "/tmp/satset-cpu-bench/$f")
+            tree_entries+="$(printf '100644 blob %s\t%s\n' "$blob" "$f")"
+            tree_entries+=$'\n'
+          done
+          tree=$(printf '%s' "$tree_entries" | git mktree)
+
+          commit=$(git commit-tree "$tree" -m "Update headless CPU benchmark chart and JSON data")
+          git push --force origin "$commit:refs/heads/assets"
+          echo "Published CPU chart and JSON data to assets ($commit)."

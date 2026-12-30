@@ -16,3 +16,7 @@ wally.lock
 # Sourcemap
 sourcemap.json
 scratch/
+
+# Python bytecode
+__pycache__/
+*.pyc
