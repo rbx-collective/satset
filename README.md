@@ -68,27 +68,33 @@ lune run tests/wire-golden.luau
 
 ## Hybrid Networking Engine
 
-Satset has two public networking surfaces:
+Satset has two public networking APIs:
 
-- **Packets (Stateless)**: One-off events like character actions or effects. Satset batches them every frame.
-- **Channels (Stateful)**: State sync for fixed-size schemas. Channels write state into a buffer, mark dirty fields with a bitmask, and send changed bytes between keyframes.
+- **Packets (Stateless)**. One-off events such as character actions or effects. Satset batches them every frame.
+- **Channels (Stateful)**. State sync for fixed-size schemas. Channels write state into a buffer, mark dirty fields with a bitmask, and send changed bytes between keyframes.
 
 Groups are a server-owned audience for Packets. They do not change the Packet
 or Channel model.
 
+Satset distinguishes three terms (see [Terminology](docs/guide/introduction.md#terminology)):
+
+- **Event**. The user-facing action of calling a packet `:fire*` method.
+- **Message**. One encoded binary payload unit produced from an event, or one channel state delta update.
+- **Batch**. The committed Luau `buffer` sent in one transport call during `PostSimulation`, carrying one or more messages.
+
 ## Implementation Details
 
-- **Buffer-backed batching**: Outgoing payloads are encoded into Luau buffers and committed as exact-size buffers before transport.
-- **Reliable run grouping**: Same-packet reliable runs share one packet id and one run count.
-- **Adaptive reliable delta**: Direct reliable traffic tracks the previous same-size batch. General payloads use XOR, text can stay raw when XOR is not useful, and any run that holds one uniform-width schema can transpose its delta bytes when zero bytes dominate. Broadcast reliable traffic stays raw.
-- **Nested structs**: Use `Satset.struct(schema)` to build reusable type objects.
-- **ByteNet-style aliases**: `string`, `uint8`, `float64`, and related names map to Satset's shorthand types.
-- **Packet dispatch**: Incoming batches are decoded in place. Each packet listener receives a decoded table.
-- **Bounds checks**: Payload errors are caught through protected calls before game code receives data.
-- **Buffer safety**: Dynamic data, such as strings and arrays, is capped against the physical buffer size.
-- **Float sanitization**: Floating-point types (`f32`, `f64`, `Vector3`, etc.) clamp `NaN` and `±Infinity` to `0`.
-- **Header stripping**: Fixed-size schemas omit per-payload size headers.
-- **Guard**: Built-in server-side rate limiting through a token bucket.
+- **Buffer-backed batching**. Outgoing events are encoded into binary messages inside Luau buffers and committed as exact-size batches before transport.
+- **Reliable run grouping**. Same-packet reliable message runs share one packet id and one run count.
+- **Adaptive reliable delta**. Direct reliable batches track the previous same-size batch. General payloads use XOR, text can stay raw when XOR is not useful, and any run that holds one uniform-width schema can transpose its delta bytes when zero bytes dominate. Broadcast reliable batches stay raw.
+- **Nested structs**. Use `Satset.struct(schema)` to build reusable type objects.
+- **ByteNet-style aliases**. `string`, `uint8`, `float64`, and related names map to Satset's shorthand types.
+- **Packet dispatch**. Incoming batches are decoded in place. Each packet listener receives a decoded event table.
+- **Bounds checks**. Payload errors are caught through protected calls before game code receives data.
+- **Buffer safety**. Dynamic data, such as strings and arrays, is capped against the physical buffer size.
+- **Float sanitization**. Floating-point types (`f16`, `f32`, `f64`, `Vector2`, `Vector3`, `Vector3F16`, and `CFrame` positions) clamp `NaN` and `±Infinity` to `0`.
+- **Header stripping**. Fixed-size schemas omit per-message size headers.
+- **Guard**. Built-in server-side rate limiting through a token bucket, consuming one token per incoming client batch.
 
 # Architecture
 

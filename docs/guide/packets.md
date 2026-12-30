@@ -1,20 +1,20 @@
 # Packets
 
-Packets are Satset's stateless event path. You send a schema-backed payload, and the receiver handles the decoded table.
+Packets are Satset's stateless event path. Firing a packet triggers an event. Satset encodes that event into a binary message and queues it into the frame batch. On arrival, the receiver decodes each message and passes the table to matching listeners.
 
 ## Automatic Batching
 
-When you call `:fireServer()` or `:fireClient()`, Satset queues the encoded payload instead of sending it immediately. During `PostSimulation`, each queue is committed to one or more buffers and sent through the matching remote.
+When you call `:fireServer()` or `:fireClient()`, Satset encodes the event into a message and queues it instead of sending it immediately. During `PostSimulation`, each queue is committed to one or more batches and sent through the matching remote.
 
-Reliable traffic is committed at the frame flush by default. Direct reliable traffic also gets two wire-format passes before send:
+Reliable traffic is committed at the frame flush by default. Direct reliable batches also get two wire-format passes before send:
 
-- same-packet runs share one packet id and one run count;
+- runs of repeated same-packet messages share one packet id and one run count;
 - same-size batches are compared with the previous batch for that peer;
 - general payloads use XOR delta bytes;
 - text payloads stay raw when XOR does not produce enough zero bytes;
 - runs over one uniform-width schema can transpose their delta bytes when zero bytes dominate.
 
-Unreliable traffic still splits around 900 bytes by default. Fixed-size packet schemas omit payload-size headers.
+Unreliable batches still split at 900 bytes by default. Fixed-size packet schemas omit per-message payload-size headers.
 
 ## Reliability
 
