@@ -4,10 +4,10 @@
 
 # Sat·Set
 
-![CI](https://github.com/bookek/satset/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/github/v/release/bookek/satset?label=version&color=orange)
+![CI](https://github.com/rbx-collective/satset/actions/workflows/build.yml/badge.svg)
+![Version](https://img.shields.io/github/v/release/rbx-collective/satset?label=version&color=orange)
 ![Platform](https://img.shields.io/badge/platform-Roblox-00A2FF)
-![License](https://img.shields.io/github/license/bookek/satset?color=blue)
+![License](https://img.shields.io/github/license/rbx-collective/satset?color=blue)
 
 </div>
 
@@ -19,22 +19,28 @@ Satset is a buffer-backed networking library for [Roblox](https://roblox.com). I
 
 Satset keeps packet data in Luau `buffer` objects until the API boundary. Packet listeners receive decoded tables. Channel subscribers receive reconstructed state tables.
 
+> [!TIP]
+> **Using Satset in your game?** [Open a showcase issue](https://github.com/rbx-collective/satset/issues/new?template=showcase.md) and we'd love to feature it here.
+
 # Performance Benchmarks
 
-The benchmark suite in `benchmarks/` compares Satset with native Roblox remotes and community networking libraries. Each row runs 600 frames with 200 events per frame. The report includes normalized bandwidth, visible GC movement, submitted wire bytes, workload duration, and drain time.
+Studio and headless CPU benchmarks run separately so CI can refresh CPU numbers on every push to `main` without mixing runner hardware with local Studio captures.
 
-## Latest Full Run
+## Studio Benchmarks
 
-The latest report has separate static and moving runs. Static repeats one payload. Moving changes values by frame and event slot.
+Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in moving and static modes.
 
-| Variant | **Satset** bandwidth wins | Other winner |
-| :--- | ---: | :--- |
-| Static | 6 / 6 | - |
-| Moving | 5 / 6 | Zap leads Strings |
+![Satset Studio Benchmarks](docs/assets/benchmarks-studio.png)
 
-Satset completed every row at 120,000 sent and received events. The moving run is the better reference for changing game state; the static run shows the best case for repeated-data compression.
+Full tables live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Studio captures are in [moving-benchmark.json](benchmarks/moving-benchmark.json) and [static-benchmark.json](benchmarks/static-benchmark.json).
 
-Read the full [benchmark report](benchmarks/Benchmarks.md) for per-library GC, wire shape, duration, drain, FPS, and completion data. Raw Studio output is in [moving-benchmark.json](benchmarks/moving-benchmark.json) and [static-benchmark.json](benchmarks/static-benchmark.json).
+## Headless CPU Benchmarks
+
+The five libraries that run without Roblox runtime APIs execute in [benchmarks/cpu/benchmark.py](benchmarks/cpu/benchmark.py) under Luau `0.751 --codegen -O2` and `zstd -1`. GitHub Actions publishes the chart and JSON to the `assets` branch on each push to `main`.
+
+![Satset Headless CPU Benchmarks](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmarks.png)
+
+Raw CI output is in [cpu-benchmark.json](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmark.json).
 
 # Documentation
 
@@ -184,7 +190,7 @@ For a detailed step-by-step walkthrough of a packet's lifecycle, see the [Archit
 Add Satset to your `wally.toml`:
 
 ```toml
-satset = "protheeuz/satset@0.6.0"
+satset = "protheeuz/satset@0.7.0"
 ```
 
 Then run `wally install`.
