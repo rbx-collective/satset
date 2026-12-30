@@ -12,12 +12,22 @@ export type Transport = {
 	onClient: (self: Transport, reliable: boolean, callback: (payload: any) -> ()) -> Connection,
 }
 
+export type ChannelTransport = {
+	sendChannel: (reliable: boolean, payload: buffer) -> (),
+	onChannel: (reliable: boolean, callback: (payload: buffer) -> ()) -> Connection,
+}
+
 local REQUIRED_METHODS = {
 	"sendToServer",
 	"sendToClient",
 	"sendToAllClients",
 	"onServer",
 	"onClient",
+}
+
+local REQUIRED_CHANNEL_METHODS = {
+	"sendChannel",
+	"onChannel",
 }
 
 local Transport = {}
@@ -30,6 +40,16 @@ function Transport.assertValid(candidate: any): Transport
 	end
 
 	return candidate :: Transport
+end
+
+function Transport.assertValidChannel(candidate: any): ChannelTransport
+	assert(type(candidate) == "table", "[Satset] channelTransport must be a table")
+
+	for _, methodName in REQUIRED_CHANNEL_METHODS do
+		assert(type(candidate[methodName]) == "function", `[Satset] channelTransport is missing {methodName}()`)
+	end
+
+	return candidate :: ChannelTransport
 end
 
 return Transport

@@ -65,9 +65,11 @@ export type SatsetConfig = {
 	guard: Guard.GuardConfig?,
 	batching: Batcher.BatchingConfig?,
 	transport: Transport.Transport?,
+	channelTransport: Transport.ChannelTransport?,
 }
 
 export type PacketTransport = Transport.Transport
+export type ChannelTransport = Transport.ChannelTransport
 export type Connection = Packet.Connection
 
 --[[
@@ -82,12 +84,21 @@ function Satset.start(config: SatsetConfig?)
 		warn("[Satset] Already initialized. Ignoring duplicate start() call.")
 		return
 	end
+
+	local cfg: SatsetConfig = config or {} :: SatsetConfig
+
+	-- validate injected transports before flipping _initialized so bad configs fail atomically
+	if cfg.transport ~= nil then
+		Transport.assertValid(cfg.transport)
+	end
+	if cfg.channelTransport ~= nil then
+		Transport.assertValidChannel(cfg.channelTransport)
+	end
+
 	_initialized = true
 
 	local context = if IS_SERVER then "Server" else "Client"
 	print(`[Satset v{VERSION}] Initializing on {context} >ᴗ<`)
-
-	local cfg: SatsetConfig = config or {} :: SatsetConfig
 
 	-- Apply custom batching configuration if provided.
 	if cfg.batching then
@@ -100,10 +111,13 @@ function Satset.start(config: SatsetConfig?)
 	-- The batcher hooks into PostSimulation to flush outgoing data.
 	Batcher.init()
 
-	-- Channel sync mounts after the batcher, so its flush step runs after the
-	-- packet flush within one simulation step. Remotes for channels are
-	-- owned by Bridge and mounted through its channel adapter.
-	Channel.mount(Bridge.channelTransport())
+	-- Channel sync mounts after the batcher so its flush runs after packets in
+	-- one simulation step; keep any earlier Channel.mount() untouched
+	if cfg.channelTransport then
+		Channel.mount(cfg.channelTransport)
+	elseif not Channel._isMounted() then
+		Channel.mount(Bridge.channelTransport())
+	end
 
 	if IS_SERVER then
 		-- DDoS protection is mandatory on the server.

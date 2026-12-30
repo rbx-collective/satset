@@ -5,15 +5,9 @@
 
 local Transport = require(script.Parent.Transport)
 
--- Shape of the record Channel.mount() consumes; a structural twin of
--- Channel.ChannelTransport, since requiring Networking.Channel from Core
--- would invert the dependency direction.
-export type ChannelTransport = {
-	sendChannel: (reliable: boolean, payload: buffer) -> (),
-	onChannel: (reliable: boolean, callback: (payload: buffer) -> ()) -> Transport.Connection,
-}
+-- re-export Transport.ChannelTransport so Bridge callers need one import
+export type ChannelTransport = Transport.ChannelTransport
 
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local IS_SERVER = RunService:IsServer()
@@ -25,6 +19,7 @@ local CHANNEL_RELIABLE_NAME = "__SatsetChannelReliable"
 local CHANNEL_UNRELIABLE_NAME = "__SatsetChannelUnreliable"
 local REMOTE_WAIT_TIMEOUT = 10
 
+local bridgeFolder: Folder? = nil
 local reliableRemote: RemoteEvent? = nil
 local unreliableRemote: UnreliableRemoteEvent? = nil
 local channelReliableRemote: RemoteEvent? = nil
@@ -34,6 +29,10 @@ local initialized = false
 
 local Bridge = {}
 
+local function getReplicatedStorage(): ReplicatedStorage
+	return game:GetService("ReplicatedStorage")
+end
+
 local function checkClass(child: Instance, name: string, className: string)
 	if not child:IsA(className) then
 		error(`[Satset] {name} exists but is not a {className}`, 3)
@@ -41,15 +40,22 @@ local function checkClass(child: Instance, name: string, className: string)
 end
 
 local function getServerFolder(): Folder
-	local existing = ReplicatedStorage:FindFirstChild(FOLDER_NAME)
+	if bridgeFolder then
+		return bridgeFolder
+	end
+
+	local replicatedStorage = getReplicatedStorage()
+	local existing = replicatedStorage:FindFirstChild(FOLDER_NAME)
 	if existing then
 		checkClass(existing, FOLDER_NAME, "Folder")
-		return existing :: Folder
+		bridgeFolder = existing :: Folder
+		return bridgeFolder :: Folder
 	end
 
 	local folder = Instance.new("Folder")
 	folder.Name = FOLDER_NAME
-	folder.Parent = ReplicatedStorage
+	folder.Parent = replicatedStorage
+	bridgeFolder = folder
 	return folder
 end
 
@@ -74,6 +80,50 @@ local function waitForBridgeChild(parent: Instance, name: string, className: str
 
 	checkClass(child, name, className)
 	return child
+end
+
+local function getClientFolder(): Folder
+	if bridgeFolder then
+		return bridgeFolder
+	end
+
+	local folder = waitForBridgeChild(getReplicatedStorage(), FOLDER_NAME, "Folder") :: Folder
+	bridgeFolder = folder
+	return folder
+end
+
+local function ensurePacketRemotes()
+	if reliableRemote and unreliableRemote then
+		return
+	end
+
+	if IS_SERVER then
+		local folder = getServerFolder()
+		reliableRemote = getServerRemote(folder, RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
+		unreliableRemote = getServerRemote(folder, UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
+	else
+		local folder = getClientFolder()
+		reliableRemote = waitForBridgeChild(folder, RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
+		unreliableRemote = waitForBridgeChild(folder, UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
+	end
+end
+
+local function ensureChannelRemotes()
+	if channelReliableRemote and channelUnreliableRemote then
+		return
+	end
+
+	if IS_SERVER then
+		local folder = getServerFolder()
+		channelReliableRemote = getServerRemote(folder, CHANNEL_RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
+		channelUnreliableRemote =
+			getServerRemote(folder, CHANNEL_UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
+	else
+		local folder = getClientFolder()
+		channelReliableRemote = waitForBridgeChild(folder, CHANNEL_RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
+		channelUnreliableRemote =
+			waitForBridgeChild(folder, CHANNEL_UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
+	end
 end
 
 local function getRemote(reliable: boolean): RemoteEvent | UnreliableRemoteEvent
@@ -109,23 +159,16 @@ function Bridge.init(injectedTransport: Transport.Transport?)
 		return
 	end
 
-	if IS_SERVER then
-		local folder = getServerFolder()
-		reliableRemote = getServerRemote(folder, RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
-		unreliableRemote = getServerRemote(folder, UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
-		channelReliableRemote = getServerRemote(folder, CHANNEL_RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
-		channelUnreliableRemote =
-			getServerRemote(folder, CHANNEL_UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
-	else
-		local folder = waitForBridgeChild(ReplicatedStorage, FOLDER_NAME, "Folder") :: Folder
-		reliableRemote = waitForBridgeChild(folder, RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
-		unreliableRemote = waitForBridgeChild(folder, UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
-		channelReliableRemote = waitForBridgeChild(folder, CHANNEL_RELIABLE_NAME, "RemoteEvent") :: RemoteEvent
-		channelUnreliableRemote =
-			waitForBridgeChild(folder, CHANNEL_UNRELIABLE_NAME, "UnreliableRemoteEvent") :: UnreliableRemoteEvent
+	-- validate injected transport before flipping initialized and skip ReplicatedStorage entirely
+	if injectedTransport ~= nil then
+		activeTransport = Transport.assertValid(injectedTransport)
+		initialized = true
+		return
 	end
 
-	activeTransport = if injectedTransport then Transport.assertValid(injectedTransport) else createRobloxTransport()
+	ensurePacketRemotes()
+	ensureChannelRemotes()
+	activeTransport = createRobloxTransport()
 	initialized = true
 end
 
@@ -165,6 +208,8 @@ local function getChannelRemote(reliable: boolean): RemoteEvent | UnreliableRemo
 		error("[Satset] Bridge.init() must run before using the transport", 3)
 	end
 
+	ensureChannelRemotes()
+
 	if reliable then
 		return channelReliableRemote :: RemoteEvent
 	end
@@ -199,6 +244,10 @@ end
 	consumes this record.
 ]]
 function Bridge.channelTransport(): ChannelTransport
+	-- create or await channel remotes up front in hybrid mode so clients never time out
+	if initialized then
+		ensureChannelRemotes()
+	end
 	return {
 		sendChannel = Bridge.sendChannel,
 		onChannel = Bridge.onChannel,
