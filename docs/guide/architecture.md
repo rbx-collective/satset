@@ -4,6 +4,14 @@ This document describes Satset's internal data flow. It follows packets and chan
 
 For a high-level overview, see the [data flow diagram in the README](../../README.md#architecture).
 
+## Terminology
+
+Satset uses three distinct terms across this document.
+
+- **Event**. The user-facing action of calling `:fireServer`, `:fireClient`, `:fireAllClients`, `:fireAllExcept`, or `:fireGroup` on a packet. Listeners receive decoded events.
+- **Message**. One encoded binary payload unit produced by the runtime from an event, or one channel state delta update.
+- **Batch**. The committed Luau `buffer` sent in one transport call during `PostSimulation`. A batch holds one or more messages, with optional run grouping and reliable delta or transpose encoding.
+
 ## Module Overview
 
 Satset is organized into four layers:
@@ -25,7 +33,7 @@ walk finishes, so mid-disconnect listeners never fire half-removed state.
 
 ## Packet Lifecycle (Stateless)
 
-The following diagram traces a single reliable `fireServer()` call from the client to the server.
+The following diagram traces a single reliable `fireServer()` event from the client to the server.
 
 ```mermaid
 sequenceDiagram
@@ -49,10 +57,10 @@ sequenceDiagram
     Note over BT: PostSimulation fires once per frame
 
     BT->>BT: commitStream(queue)
-    BT->>BT: compact repeated packet-id runs
+    BT->>BT: compact repeated packet-id message runs
     BT->>BT: choose raw, XOR, or transposed same-size delta
-    Note right of BT: Wire: [u16 count+flags][entry...] or [run marker, id, count, payloads...]
-    BT->>BR: getReliable()
+    Note right of BT: Wire: [u16 count+flags][message...] or [run marker, id, count, messages...]
+    BT->>BR: sendToServer(true, batchBuffer)
     BR->>RE: FireServer(batchBuffer)
 
     Note over RE: Crosses the network boundary
@@ -60,53 +68,51 @@ sequenceDiagram
     RE->>BT: OnServerEvent(player, batchBuffer)
     BT->>BT: decode reliable delta
     BT->>GD: decoded batchBuffer
-    GD->>GD: consume(player) via token bucket
+    GD->>GD: consume(player) once per batch via token bucket
     alt Token available
         GD->>PK: _dispatch(batchBuffer, player)
-        PK->>BT: processBatch(batchBuffer, player, _dispatchSingle)
-        loop For each entry
-            BT->>PK: dispatch(packetId, buffer, payloadOffset, sender)
-            PK->>PK: pcall(decodeToTable)
-            PK->>SR: decodeToTable(compiled, buffer, offset)
-            SR->>SN: sanitizeFloat(value) for floating-point fields
-            SR->>SN: checkBounds(buffer, cursor, size)
-            SR-->>PK: decoded data table
+        PK->>BT: processBatch(batchBuffer, player, _dispatchSingle, _dispatchRun)
+        loop For each message or grouped run
+            BT->>PK: _dispatchSingle(...) or _dispatchRun(...)
+            PK->>SR: decode (pcall unless decodeSafe)
+            SR->>SN: inline bounds checks and float sanitization
+            SR-->>PK: decoded event table
             PK->>Dev: listener(data, sender) or listenServer(player, data) via pcall
-            Note over PK: data table constructed only if listeners exist
+            Note over PK: event table constructed only if listeners exist
         end
     else Token exhausted
-        GD--xPK: packet dropped silently
+        GD--xPK: batch dropped silently
     end
 ```
 
 ## Group Fanout
 
 `Packet:fireGroup` resolves the current server-owned membership, encodes the
-payload into the first player's stream, and copies those encoded bytes into the
-remaining member streams. It does not infer audiences from previous sends.
-The first-target choice and the per-player copies belong to the `Audience`
-module, which the other fanout entry points on Packet share.
+event into one message in the first player's stream, and copies those message
+bytes into the remaining member streams. It does not infer audiences from
+previous sends. The first-target choice and the per-player copies belong to
+the `Audience` module, which the other fanout entry points on Packet share.
 
 Each member still uses the normal per-player queue. This keeps reliable delta
 history and unreliable sequence tracking separate for every player.
 
 ### Wire Format (Reliable Batch)
 
-The reliable batch header stores a 13-bit item count plus three flags in the high bits:
+The reliable batch header stores a 13-bit message or run count plus three flags in the high bits:
 
-- `0x2000`: the run's delta bytes are transposed; the run bytes carry the shape;
-- `0x4000`: the batch is tracked for reliable delta state;
-- `0x8000`: the payload after the header is XOR delta data;
-- `0x1FFF`: count mask.
+- `0x2000`. The run's delta bytes are transposed, and the run bytes carry the shape.
+- `0x4000`. The batch is tracked for reliable delta state.
+- `0x8000`. The payload after the header is XOR delta data.
+- `0x1FFF`. Count mask.
 
 ```luau
 [u16 packetCountAndFlags]
-  [u8 packetId][u16 payloadSize][...payload bytes] (Variable size)
-  [u8 packetId][...payload bytes] (Fixed size - size header omitted)
+  [u8 packetId][u16 payloadSize][...payload bytes] (Variable-size message)
+  [u8 packetId][...payload bytes] (Fixed-size message - size header omitted)
   ...
 ```
 
-When a reliable batch contains repeated entries with the same packet id, Satset can compact that run. Runs up to 255 entries use a three-byte header:
+When a reliable batch contains repeated messages with the same packet id, Satset can compact that run. Runs up to 255 messages use a three-byte header:
 
 ```luau
 [u8 0][u8 packetId][u8 runCount][payload][payload]...
@@ -118,23 +124,24 @@ Longer runs use a five-byte header:
 [u8 0][u8 0][u8 packetId][u16 runCount][payload][payload]...
 ```
 
-Packet id `0` is reserved internally. Fixed-size payloads can be split by the compiled packet size. Variable-size payloads are decoded by the packet serializer, which returns the consumed byte count to the batcher.
+Packet id `0` is reserved internally. When `debugGcEnabled` is off, `Packet._dispatchRun` handles both fixed-size and variable-size runs and returns `(nextCursor, decodedBytes)` to the batcher.
 
 Direct same-size batches keep per-peer history. General payloads use XOR.
 Text payloads stay raw when their XOR result does not contain enough zero
-bytes. A run that packs one uniform-width schema can transpose its delta
-bytes when zero bytes dominate the transposed region.
+bytes. A single-run batch that packs one uniform-width schema can transpose its
+delta bytes when total batch zero bytes reach at least 25% of the transposed
+region.
 Broadcast reliable batches stay raw because they do not have one receiver
 history.
 
 ### Wire Format (Unreliable Batch)
 
-Unreliable batches include a sequence number for stale packet detection. If the batch exceeds 900 bytes, Satset commits the current stream and starts a new sub-batch with its own sequence number.
+Unreliable batches include a sequence number for stale batch detection. If the batch exceeds 900 bytes, Satset commits the current stream and starts a new batch with its own sequence number.
 
 ```luau
-[u16 sequenceNumber][u16 packetCount]
-  [u8 packetId][u16 payloadSize][...payload bytes] (Variable)
-  [u8 packetId][...payload bytes] (Fixed)
+[u16 sequenceNumber][u16 messageCount]
+  [u8 packetId][u16 payloadSize][...payload bytes] (Variable-size message)
+  [u8 packetId][...payload bytes] (Fixed-size message)
   ...
 ```
 
@@ -203,10 +210,10 @@ Channels periodically send a full keyframe to prevent client-side state drift ca
 
 Satset validates incoming data before it reaches a game listener:
 
-1. **Out-of-bounds shielding (`pcall`)**: Packet decoding runs inside a protected call. If a payload forces a read past the end of the buffer, the VM throws and Satset drops the packet.
-2. **Allocation caps**: Variable-length types, such as arrays, strings, and maps, cap allocations against the remaining bytes in the payload.
-3. **Float sanitization (`Sanitizer.sanitizeFloat`)**: Floating-point fields (`f32`, `f64`, `Vector3`, etc.) clamp `NaN` and `Infinity` to `0`.
-4. **Schema bounds checks (`Sanitizer.checkBounds`)**: Fixed-size schema reads check that enough bytes remain before reading.
+1. **Out-of-bounds shielding**. Packet decoding runs inside a protected call unless the schema is marked `decodeSafe` (built-in non-throwing types with inline bounds checks). If a payload forces a read past the end of the buffer, decoding fails cleanly and Satset drops the malformed message.
+2. **Allocation caps**. Variable-length types such as arrays, strings, and maps cap allocations against the remaining bytes in the buffer.
+3. **Float sanitization**. Floating-point types (`f16`, `f32`, `f64`, `Vector2`, `Vector3`, `Vector3F16`, and `CFrame` positions) clamp `NaN` and `±Infinity` to `0` through `Types` and `Sanitizer.sanitizeFloat`.
+4. **Inline schema bounds checks**. Compiled schema decoders and `Serializer` check remaining bytes before reading fixed-size fields.
 
 ## Batching
 

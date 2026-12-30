@@ -4,7 +4,7 @@ Satset treats incoming network data as untrusted. The server validates payloads 
 
 ## The Guard
 
-The **Guard** is a token bucket rate limiter used by the server. It tracks how many packets each player sends and drops anything above the limit.
+The **Guard** is a token bucket rate limiter used by the server. It tracks how many batches each player sends and drops anything above the limit.
 
 You can configure it during initialization:
 
@@ -22,15 +22,15 @@ Satset.start({
 - **refillRate**: Tokens added to the bucket every second.
 - **studioBypass**: Skips rate limiting in Roblox Studio so you can stress test locally. Published servers always use the bucket.
 
-When a player exceeds their limit, the Guard drops the packet silently. We do not print warnings to the console, which prevents exploiters from weaponizing log messages to cause server lag.
+Each incoming client batch consumes one token, not one token per message inside the batch. When a player exceeds their limit, the Guard drops the batch silently. We do not print warnings to the console, which prevents exploiters from weaponizing log messages to cause server lag.
 
 ## Memory and Bounds Protection
 
-We treat all incoming client data as hostile. If an exploiter sends a corrupted or spoofed packet, the server must not crash or lag.
+We treat all incoming client data as hostile. If an exploiter sends a corrupted or spoofed batch, the server must not crash or lag.
 
-- **OOB Shielding**: We wrap packet decoding in a `pcall`. If a malicious client truncates a buffer to force an out-of-bounds read, the operation fails silently. The server drops the packet without printing stack traces to the console.
-- **Allocation Capping**: When reading variable-length types like arrays or strings, we cap the `table.create` allocation to the actual remaining bytes in the buffer. If an exploiter sends a 4-byte payload claiming to contain 65,000 elements, Satset limits the array size to match the buffer. This stops memory exhaustion and garbage collector spikes.
-- **Float sanitization**: Satset clamps `NaN` and `±Infinity` to `0` when reading or writing floating-point numbers (`f32`, `f64`, `Vector3`). This keeps corrupted math out of game state.
+- **OOB shielding**. Packet decoding runs inside a protected call (except built-in schemas already marked safe from throwing). If a malicious client truncates a buffer to force an out-of-bounds read, decoding fails cleanly and Satset drops the malformed message without printing stack traces to the console.
+- **Allocation capping**. When reading variable-length types such as arrays or strings, Satset caps the `table.create` allocation to the remaining bytes in the buffer. If an exploiter sends a 4-byte message claiming to contain 65,000 elements, Satset limits the array size to match the buffer. This cap stops memory exhaustion and garbage collector spikes.
+- **Float sanitization**. Satset clamps `NaN` and `±Infinity` to `0` when reading or writing floating-point numbers (`f16`, `f32`, `f64`, `Vector2`, `Vector3`, `Vector3F16`, and `CFrame` positions). This clamp keeps corrupted math out of game state.
 
 ## Listener Protection
 

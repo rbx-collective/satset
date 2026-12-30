@@ -1,6 +1,6 @@
 # Channels
 
-Channels are Satset's state sync path. A packet represents an event. A channel represents the current state of an object.
+Channels are Satset's state sync path. A packet represents an event. A channel represents the current state of an object. For dynamic, server-owned player audiences that receive multiple event types, use a [Group](../api/group.md) with `Packet:fireGroup`.
 
 ## Delta Compression
 
