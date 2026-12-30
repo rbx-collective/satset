@@ -329,12 +329,18 @@ local function flushMountedChannels()
 	end
 end
 
+function Channel._isMounted(): boolean
+	return mountedState.send ~= nil or mountedState.reliableReceive ~= nil or mountedState.unreliableReceive ~= nil
+end
+
 --[[ Mounts channel syncing onto a transport adapter, once. Server side
 	installs the flush step; client side subscribes to both channel remotes
 	and drops payloads that are not buffers before they reach the decoder. ]]
 function Channel.mount(transport: ChannelTransport)
-	assert(transport ~= nil, "[Satset] Channel.mount() needs a transport")
-	if mountedState.send or mountedState.reliableReceive or mountedState.unreliableReceive then
+	assert(type(transport) == "table", "[Satset] Channel.mount() needs a transport")
+	assert(type(transport.sendChannel) == "function", "[Satset] Channel.mount() transport is missing sendChannel()")
+	assert(type(transport.onChannel) == "function", "[Satset] Channel.mount() transport is missing onChannel()")
+	if Channel._isMounted() then
 		return
 	end
 

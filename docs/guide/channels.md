@@ -50,14 +50,14 @@ end)
 
 ## Transport
 
-Channel sync does not share the packet remotes. Bridge creates two dedicated channel remotes (`__SatsetChannelReliable` and `__SatsetChannelUnreliable`) during init and offers them as a `ChannelTransport` pair: `sendChannel(reliable, payload)` plus `onChannel(reliable, callback)`.
+Channel sync does not share the packet remotes. Pass `channelTransport` to `Satset.start()` (or call `Channel.mount()` before `Satset.start()`) to mount a custom adapter without creating Roblox channel remotes. Passing both `transport` and `channelTransport` skips `ReplicatedStorage` entirely.
 
-`Satset.start()` calls `Channel.mount()` once over the Bridge adapter on both sides:
+When `channelTransport` is omitted and no earlier mount exists, `Satset.start()` creates or awaits Bridge's two dedicated channel remotes (`__SatsetChannelReliable` and `__SatsetChannelUnreliable`) and mounts them through `Bridge.channelTransport()`.
 
-- the server installs its flush step on `PostSimulation`, after the packet flush, so the two steps run within one simulation step;
-- the client subscribes to both channel remotes and drops payloads that are not buffers before they reach the decoder.
+- The server installs its flush step on `PostSimulation`, after the packet flush, so the two steps run within one simulation step.
+- The client subscribes to both channel remotes and drops payloads that are not buffers before they reach the decoder.
 
-`mount()` is idempotent, so the first mount stays. A host that wants to route channel payloads through its own transport mounts first, and `Satset.start()` keeps that choice.
+`mount()` is idempotent, so the first mount stays.
 
 ## Constraints
 
