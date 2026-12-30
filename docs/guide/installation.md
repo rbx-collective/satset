@@ -8,7 +8,7 @@ Add Satset to your `wally.toml`:
 
 ```toml
 [dependencies]
-Satset = "protheeuz/satset@0.6.0"
+Satset = "protheeuz/satset@0.7.0"
 ```
 
 Then run:
@@ -19,7 +19,7 @@ wally install
 
 ## Manual Installation
 
-1. Download the latest `Satset-vX.Y.Z.rbxm` from the [Releases](https://github.com/bookek/satset/releases) page.
+1. Download the latest `Satset-vX.Y.Z.rbxm` from the [Releases](https://github.com/rbx-collective/satset/releases) page.
 2. Drag and drop it into `ReplicatedStorage` in your Roblox Studio place.
 
 ## Rojo

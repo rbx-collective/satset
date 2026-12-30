@@ -401,7 +401,6 @@ local function runBenchmark(tool: string, bench: string): Benchmark
 	local cycleGcSamples = 0
 	local pendingCycleGcStart: number? = nil
 	local finished = false
-	local startedAt = os.clock()
 
 	-- Content fingerprint for the Strings probe: string count, character sum, and a
 	-- 32-bit mix of the last three bytes of every string (the per-frame digits).
@@ -432,6 +431,7 @@ local function runBenchmark(tool: string, bench: string): Benchmark
 		method = event.fire or event.Fire or event.send
 	end
 
+	local startedAt = os.clock()
 	local connection = RunService.PostSimulation:Connect(function(dt: number)
 		if pendingCycleGcStart ~= nil then
 			local cycleDelta = gcinfo() - pendingCycleGcStart

@@ -4,6 +4,39 @@ All notable changes to Satset will be documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned per [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-31
+
+> **Satset 0.7.0 is here 🥳 ringing in 2027 with faster hot paths. 2027 resolution: drop frame times, never drop frames, and leave 64 KB ghost streams back in 2026 🎆🎉**
+
+This release focuses on hot-path CPU speedups across serialization, batching,
+and dispatch, adds runtime-agnostic transport injection for both packets and
+channels, fixes a per-player stream leak in `fireClient`, and standardizes API
+terminology. Wire format remains bit-identical to `0.6.0`.
+
+### Added
+
+- **Runtime-Agnostic Transport Injection**: Added `SatsetConfig.channelTransport`, `Transport.ChannelTransport`, `Transport.assertValidChannel`, and `Channel._isMounted()` so Satset runs without `ReplicatedStorage` or Roblox remotes when transports are injected (#52).
+- **Vector3F16 Array Fast Path**: Added a specialized `Types.array(Types.Vector3F16)` path using native vector writes and `f16` bitcast packing (#45).
+- **Compiled Schema Fast Paths**: Added compiled table decoders, dynamic encoders, size calculators, and string span hooks (`readSpan` and `writeSpan`) in `SchemaCompiler` and `Types`, and expanded the fixed encoder fast path (#48).
+- **Grouped Run Dispatch and `Connection.dispatch2`**: Added `Packet._dispatchRun` to hoist packet lookup, decoder resolution, and `dispatchDepth` across grouped runs (#49, #50). Added fixed two-argument `Connection.dispatch2` for single-message dispatch (#49) and marked built-in non-throwing schemas `decodeSafe` to skip `pcall` inside `_dispatchRun` (#49).
+- **Terminology Guide**: Standardized `event`, `message`, and `batch` terminology across the README, guides, and API reference (#51, closes #30).
+
+### Changed
+
+- **Lazy Bridge Remote Initialization**: Deferred `ReplicatedStorage` access in `Bridge` and split packet and channel remote creation so packet-only transport overrides only create channel remotes, while full overrides create no Roblox remotes (#52).
+- **Engine 747 Vector APIs**: Adopted `buffer.readvectorf32x3` and `buffer.writevectorf32x3` for `Vector3` and `Vector3` arrays with automatic fallback on older runtimes (#43, closes #42).
+- **Half-Precision and Bitpacked Array Paths**: Replaced `f16` bit math with bitcast packing and a 512-byte lookup table (#45), collapsed `Vector3F16` range checks with `bit32.bor` and packed `u32` plus `u16` writes (#50), and unrolled 8-bit bitpacked boolean array reads and writes (#46).
+- **Reliable Batcher Hot Path**: Sped up reliable XOR delta and zero counting with 16-byte word unrolling and 32-bit SWAR, replaced byte-wise matrix transpose with a 4x4 `u32` butterfly (#47), added single-run compaction tracking and direct `debugGc` gating (#49), and inlined the common reliable `Batcher.allocateForServer` path (#50).
+- **Guard Documentation**: Clarified that Guard consumes one token per incoming batch rather than per individual message (#51, closes #30).
+- **Benchmark Report and Headless CPU CI**: Rebuilt the Studio benchmark report across 14 libraries (adding unmodified Ion v0.2) with landscape Studio and headless Luau CPU charts, and added a `main`-branch CI workflow that publishes updated CPU numbers to the `assets` branch.
+
+### Fixed
+
+- **Disconnected Player Handling in `fireClient`**: Dropped `Player` instances that have already left `Players` before stream allocation so late `Packet:fireClient` calls do not recreate leaked 64 KB streams or delta state, and rejected invalid non-player inputs (#41, by @jaleedvgh).
+- **Non-Finite Cursor and Size Bounds**: Updated compiled fixed and dynamic `tableDecoder` paths plus variable grouped runs in `Packet._dispatchRun` so `NaN`, `math.huge`, and negative offsets fail closed (#48, #49, #50).
+- **Atomic `Satset.start()` Validation**: Validated injected `transport` and `channelTransport` before flipping `_initialized` so bad configs fail cleanly without blocking a later valid start (#52).
+- **Truncated `string8` Array Bounds Guard**: Rejected `Types.array(Types.string8)` buffers whose header is truncated or whose declared element count exceeds the remaining buffer bytes before decoding (#53).
+
 ## [0.6.0] - 2026-11-09
 
 > **Satset 0.6.0 is here - your entities move, your bandwidth doesn't. monday tried to choke on 7,200 Kbps and satset handed it 430 instead, monday still has no comeback >.<'**

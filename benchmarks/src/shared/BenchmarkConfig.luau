@@ -22,6 +22,7 @@ local selectedTools = {
 	blink = true,
 	blinkblox = true,
 	courier = true,
+	ion = true,
 	jolt = true,
 	lync = true,
 	netray_compile = true,
