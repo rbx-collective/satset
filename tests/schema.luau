@@ -714,6 +714,24 @@ do
 			assert(out.value[i] == arr[i], `string8 array element {i} mismatch`)
 		end
 	end
+	local s8WireSample = { "", "hi" }
+	local s8WireSize = strArray.getSize(s8WireSample)
+	assert(s8WireSize == 8, "string8 array getSize must use 2-byte element lengths")
+	local s8WireBuf = buffer.create(s8WireSize)
+	strArray.write(s8WireBuf, 0, s8WireSample)
+	assert(buffer.readu16(s8WireBuf, 0) == 2, "string8 array count header must be u16")
+	assert(buffer.readu16(s8WireBuf, 2) == 0, "string8 array empty element length must be u16")
+	assert(buffer.readu16(s8WireBuf, 4) == 2, "string8 array element length must be u16")
+	assert(buffer.readstring(s8WireBuf, 6, 2) == "hi", "string8 array element bytes must follow u16 length")
+	local max255 = string.rep("z", 255)
+	local max255Buf = Serializer.encode(s8ArrSchema, { value = { max255 } })
+	assert(buffer.len(max255Buf) == 259, "string8 array 255-byte element encoded size mismatch")
+	local max255Out, max255Consumed = Serializer.decodeToTable(s8ArrSchema, max255Buf, 0)
+	assert(
+		max255Out and max255Consumed == 259 and #max255Out.value == 1 and max255Out.value[1] == max255,
+		"string8 array 255-byte element round-trip mismatch"
+	)
+
 	local tooLong = { string.rep("x", 256) }
 	local okDirect, errDirect = pcall(function()
 		local b = buffer.create(strArray.getSize(tooLong))
@@ -748,6 +766,16 @@ do
 	buffer.writeu16(s8ArrOver, 2, 256)
 	local s8ArrOverOut, s8ArrOverLen = Serializer.decodeToTable(s8ArrSchema, s8ArrOver, 0)
 	assert(s8ArrOverOut and #s8ArrOverOut.value == 0 and s8ArrOverLen == 2, "string8 array strLen > 255 must abort")
+	local s8ArrCountOver = buffer.create(6)
+	buffer.writeu16(s8ArrCountOver, 0, 5)
+	local s8ArrCountOut, s8ArrCountLen = Serializer.decodeToTable(s8ArrSchema, s8ArrCountOver, 0)
+	assert(
+		s8ArrCountOut and #s8ArrCountOut.value == 0 and s8ArrCountLen == 2,
+		"string8 array truncated count must abort without fabricating elements"
+	)
+	local s8ArrShortHdr = buffer.create(1)
+	local s8ArrShortOut, s8ArrShortLen = strArray.readSpan(s8ArrShortHdr, 0)
+	assert(#s8ArrShortOut == 0 and s8ArrShortLen == 2, "string8 array 1-byte buffer must abort cleanly")
 
 	local s16ArrSchema = SchemaCompiler.compile({ value = Types.array(Types.string16) })
 	for _, arr in { {}, { "one", "", "three" } } do

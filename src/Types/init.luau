@@ -669,9 +669,15 @@ end
 
 local function readString8ArraySpan(b: buffer, cursor: number): ({ any }, number)
 	local bufLen = buffer.len(b)
+	if cursor + 2 > bufLen then
+		return {}, cursor + 2
+	end
 	local len = buffer.readu16(b, cursor)
 	local maxPossible = math.floor((bufLen - cursor - 2) / 2)
-	len = math.min(len, math.max(maxPossible, 0))
+	if len > maxPossible then
+		-- reject truncated counts before allocating so partial buffers never fabricate empty strings
+		return {}, cursor + 2
+	end
 	local arr, pos = table.create(len), cursor + 2
 	for i = 1, len do
 		local nextPos = pos + 2
@@ -701,6 +707,7 @@ local function writeString8ArraySpan(b: buffer, cursor: number, value: { any }):
 		if strLen > 255 then
 			error("string8 values cannot exceed 255 bytes", 2)
 		end
+		-- u16 element lengths give zstd cleaner match anchors on string arrays than u8
 		buffer.writeu16(b, pos, strLen)
 		buffer.writestring(b, pos + 2, str, strLen)
 		pos += 2 + strLen
