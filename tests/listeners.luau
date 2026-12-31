@@ -218,17 +218,23 @@ local mukhlisConn = PlayerState:subscribe(function(_entityId, state)
 	mukhlisSubReceived += state.hp
 end)
 
-local deltaBuf = buffer.create(10)
-buffer.writeu8(deltaBuf, 0, 1)
-buffer.writeu32(deltaBuf, 1, 101)
-buffer.writeu32(deltaBuf, 5, 0xFFFFFFFF)
-buffer.writeu8(deltaBuf, 9, 100)
+local deltaSeq = 0
+local function nextChannelFrame(): buffer
+	deltaSeq += 1
+	local b = buffer.create(12)
+	buffer.writeu8(b, 0, 1)
+	buffer.writeu32(b, 1, 101)
+	buffer.writeu16(b, 5, deltaSeq)
+	buffer.writeu32(b, 7, 0xFFFFFFFF)
+	buffer.writeu8(b, 11, 100)
+	return b
+end
 
-ClientChannel._applyUpdate(deltaBuf)
+ClientChannel._applyUpdate(nextChannelFrame())
 assert(mukhlisSubReceived == 100, "channel subscriber was not invoked")
 
 mukhlisConn:Disconnect()
-ClientChannel._applyUpdate(deltaBuf)
+ClientChannel._applyUpdate(nextChannelFrame())
 assert(mukhlisSubReceived == 100, "channel subscriber invoked after disconnect")
 
 mukhlisConn:Disconnect()
@@ -246,19 +252,19 @@ subConnB = PlayerState:subscribe(function()
 	table.insert(subOrder, "B")
 end)
 
-ClientChannel._applyUpdate(deltaBuf)
+ClientChannel._applyUpdate(nextChannelFrame())
 assert(
 	#subOrder == 2 and subOrder[1] == "A" and subOrder[2] == "B",
 	"subscriber B was skipped during self-disconnect of subscriber A"
 )
 
 subOrder = {}
-ClientChannel._applyUpdate(deltaBuf)
+ClientChannel._applyUpdate(nextChannelFrame())
 assert(#subOrder == 1 and subOrder[1] == "B", "subscriber A ran after self-disconnect")
 
 subConnB:Disconnect()
 subOrder = {}
-ClientChannel._applyUpdate(deltaBuf)
+ClientChannel._applyUpdate(nextChannelFrame())
 assert(#subOrder == 0, "subscriber B ran after disconnect")
 
 do

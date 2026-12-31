@@ -128,6 +128,7 @@ function Satset.start(config: SatsetConfig?)
 			_guard:removePlayer(player)
 			Batcher.removePlayer(player)
 			Group._removePlayer(player)
+			Channel.removePlayer(player)
 		end)
 
 		-- Reliable packet listener.

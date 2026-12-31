@@ -227,6 +227,34 @@ function Bridge.sendChannel(reliable: boolean, payload: buffer)
 end
 
 --[[
+	Sends one channel payload to a single client. Used for late-join snapshots.
+]]
+function Bridge.sendChannelToClient(reliable: boolean, player: Player, payload: buffer)
+	local remote = getChannelRemote(reliable) :: RemoteEvent
+	remote:FireClient(player, payload)
+end
+
+--[[
+	Tells the server this client mounted its channel listeners and defined its
+	startup channels, reusing __SatsetChannelReliable so no extra remote is needed.
+]]
+function Bridge.sendChannelReady()
+	local remote = getChannelRemote(true) :: RemoteEvent
+	remote:FireServer()
+end
+
+--[[
+	Listens for client-ready signals on __SatsetChannelReliable and ignores any
+	extra arguments a client sends.
+]]
+function Bridge.onChannelReady(callback: (player: Player) -> ()): Transport.Connection
+	local remote = getChannelRemote(true) :: RemoteEvent
+	return remote.OnServerEvent:Connect(function(player)
+		callback(player)
+	end)
+end
+
+--[[
 	Connects one of the dedicated channel remotes on the client and delivers
 	buffers only, which keeps the decoder away from malformed payloads.
 ]]
@@ -251,6 +279,9 @@ function Bridge.channelTransport(): ChannelTransport
 	return {
 		sendChannel = Bridge.sendChannel,
 		onChannel = Bridge.onChannel,
+		sendChannelToClient = Bridge.sendChannelToClient,
+		sendChannelReady = Bridge.sendChannelReady,
+		onChannelReady = Bridge.onChannelReady,
 	}
 end
 

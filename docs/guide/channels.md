@@ -8,6 +8,12 @@ Channels send a full keyframe first. After that, `:set()` compares the encoded f
 
 Clients validate every record and field mask in a received batch before mutating any entity state or invoking callbacks. If any record is truncated, references an unknown channel, sets an unknown field bit, or leaves trailing bytes, the whole batch is dropped.
 
+Each record uses an 11-byte header (`channelId: u8`, `entityId: u32`, `seq: u16`, `mask: u32`). Sequence numbers advance per entity across keyframes, deltas, and destroy tombstones, wrapping safely at 65,536. Clients drop duplicate or older updates and skip delta records for entities that have not received an initial keyframe yet, without discarding other valid records in the same batch. Unreliable channels retain a bounded ring of destroyed entity sequences (`512` on clients, `1,024` on the server) so delayed packets cannot resurrect removed entities and evicted client entries always precede server eviction.
+
+## Late-Join Hydration
+
+After a client mounts a channel transport and defines at least one channel, Satset schedules a one-time ready signal with `task.defer` through `transport.sendChannelReady()` (`Bridge.channelTransport()` rides `__SatsetChannelReliable`). The server responds once per player (until `Players.PlayerRemoving` clears it) with one reliable keyframe snapshot per non-empty channel. Define startup channels synchronously before yielding so they are registered before the deferred ready signal fires. Custom headless transports can trigger the same path explicitly with `Channel.requestSync()` on the client or `Channel.syncPlayer(player)` on the server.
+
 ## Definition
 
 ```luau
@@ -51,7 +57,7 @@ PlayerState:onRemoved(function(entityId)
 end)
 ```
 
-Calling `entity:destroy()` on a synced entity sends a 9-byte reliable removal message (`mask == 0`) on the next flush, even when the channel uses `unreliable = true`. Clients delete the stored entity buffer before invoking `:onRemoved()` listeners.
+Calling `entity:destroy()` on a synced entity sends an 11-byte reliable removal message (`mask == 0`) on the next flush, even when the channel uses `unreliable = true`. Clients delete the stored entity buffer before invoking `:onRemoved()` listeners.
 
 > [!NOTE]
 > Channels write server-side state into a buffer and mark a bitmask. Client subscribers still receive a normal table, because that is the public API boundary.

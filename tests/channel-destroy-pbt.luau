@@ -1,6 +1,5 @@
--- stateful pbt for #55 and #56 (destroy tombstones, batching, MTU splitting, no-op skip, atomic pass-1 decode)
--- runs deterministic seeded ops against two isolated Channel.luau instances
--- pre-#57 scope: unreliable frames get dropped or duplicated, not replayed after destroy (#57 owns u16 ordering)
+-- stateful pbt for #55, #56, and #57 (destroy tombstones, batching, MTU splits, no-op skip, atomic pass-1, u16 ordering, delayed unreliable replays, late-joiner hydration)
+-- runs deterministic seeded ops against isolated Channel.luau instances (server + client + lateClient)
 
 local fs = require("@lune/fs")
 local process = require("@lune/process")
@@ -10,11 +9,13 @@ local rootEnv = getfenv(0) :: any
 local channelPath = process.env.SATSET_CHANNEL_PATH or "src/Networking/Channel.luau"
 local channelSrc = fs.readFile(channelPath)
 
-local SEED = 0xC0FFEE56
+local SEED = 0xC0FFEE57
 local STEPS = 1500
 local ID_POOL = 45
-local FULL_RECORD_SIZE = 28 -- 9 header + 19 state (u8 + f16 + f32 + Vector3)
+local HEADER_SIZE = 11
+local FULL_RECORD_SIZE = 30 -- 11 header + 19 state (u8 + f16 + f32 + Vector3)
 local INVALID_MASK_BIT = 0x10 -- bit 4 does not exist in 4-field schema
+local MAX_REPLAY_RING = 40
 
 local function loadChunk(path: string, env: any, chunkName: string)
 	local src = fs.readFile(path)
@@ -118,6 +119,7 @@ end
 local clockRef = { now = 100 }
 local server = makeSide(true, clockRef)
 local client = makeSide(false, clockRef)
+local lateClient = makeSide(false, clockRef)
 
 local clientReliableCb: ((any) -> ())? = nil
 local clientUnreliableCb: ((any) -> ())? = nil
@@ -133,7 +135,33 @@ client.Channel.mount({
 	end,
 })
 
+local lateReliableCb: ((any) -> ())? = nil
+local lateUnreliableCb: ((any) -> ())? = nil
+local serverReadyCb: ((player: any) -> ())? = nil
+local latePlayer = { name = "late" }
+local lateHydrated = false
+local lateSnapshotCount = 0
+
+lateClient.Channel.mount({
+	sendChannel = function() end,
+	onChannel = function(reliable: boolean, cb: (any) -> ())
+		if reliable then
+			lateReliableCb = cb
+		else
+			lateUnreliableCb = cb
+		end
+		return { Disconnect = function() end }
+	end,
+	sendChannelReady = function()
+		if serverReadyCb then
+			serverReadyCb(latePlayer)
+		end
+	end,
+})
+
 local reliableQueue: { buffer } = {}
+local replayRing: { buffer } = {}
+local replayHead = 0
 local rng = makeRng(SEED)
 local dropUnreliableRate = 35 -- percent
 local lastFlushRelSends = 0
@@ -149,6 +177,8 @@ local counts = {
 	staleOps = 0,
 	flushes = 0,
 	bursts = 0,
+	replays = 0,
+	lateJoins = 0,
 	fuzzMalformed = 0,
 	resyncs = 0,
 	multiChunkFlushes = 0,
@@ -167,6 +197,12 @@ server.Channel.mount({
 				maxUnrelChunkBytes = len
 			end
 			assert(len <= 900, `[seed={SEED}] unreliable chunk exceeded 900 B MTU: {len}`)
+			-- save copy for out-of-order / post-destroy replay attacks
+			local copy = buffer.create(len)
+			buffer.copy(copy, 0, payload, 0, len)
+			replayHead = (replayHead % MAX_REPLAY_RING) + 1
+			replayRing[replayHead] = copy
+
 			if rng(100) <= dropUnreliableRate then
 				return
 			end
@@ -176,9 +212,23 @@ server.Channel.mount({
 					clientUnreliableCb(payload)
 				end
 			end
+			-- ambient unreliable broadcasts reach lateClient once connected
+			if lateHydrated and lateUnreliableCb and rng(100) <= 50 then
+				lateUnreliableCb(payload)
+			end
 		end
 	end,
 	onChannel = function()
+		return { Disconnect = function() end }
+	end,
+	sendChannelToClient = function(reliable: boolean, player: any, payload: buffer)
+		assert(reliable == true and player == latePlayer, `[seed={SEED}] bad snapshot target`)
+		lateSnapshotCount += 1
+		assert(lateReliableCb ~= nil, "missing late reliable callback")
+		lateReliableCb(payload)
+	end,
+	onChannelReady = function(cb: (player: any) -> ())
+		serverReadyCb = cb
 		return { Disconnect = function() end }
 	end,
 })
@@ -218,6 +268,19 @@ local unrelCli = client.Channel.defineChannel({
 	resyncInterval = 1e9,
 })
 
+local relLate = lateClient.Channel.defineChannel({
+	name = "PbtRel",
+	schema = makeSchema(lateClient.Types),
+	unreliable = false,
+	resyncInterval = 1e9,
+})
+local unrelLate = lateClient.Channel.defineChannel({
+	name = "PbtUnrel",
+	schema = makeSchema(lateClient.Types),
+	unreliable = true,
+	resyncInterval = 1e9,
+})
+
 type ModelState = {
 	hp: number,
 	half: number,
@@ -226,9 +289,12 @@ type ModelState = {
 }
 
 local cliReg = client.Channel._getRegistry()
+local lateReg = lateClient.Channel._getRegistry()
 local srvReg = server.Channel._getRegistry()
 local knownRel: { [number]: boolean } = {}
 local knownUnrel: { [number]: boolean } = {}
+local knownLateRel: { [number]: boolean } = {}
+local knownLateUnrel: { [number]: boolean } = {}
 local relModel: { [number]: ModelState } = {}
 local unrelModel: { [number]: ModelState } = {}
 local relHandles: { [number]: any } = {}
@@ -285,6 +351,24 @@ unrelCli:onRemoved(function(id: number)
 	knownUnrel[id] = nil
 end)
 
+relLate:subscribe(function(id: number)
+	knownLateRel[id] = true
+end)
+relLate:onRemoved(function(id: number)
+	assert(knownLateRel[id], `[seed={SEED}] late rel onRemoved fired for unknown or duplicate entity {id}`)
+	assert(lateReg[1].clientState[id] == nil, `[seed={SEED}] late rel clientState[{id}] still set during onRemoved`)
+	knownLateRel[id] = nil
+end)
+
+unrelLate:subscribe(function(id: number)
+	knownLateUnrel[id] = true
+end)
+unrelLate:onRemoved(function(id: number)
+	assert(knownLateUnrel[id], `[seed={SEED}] late unrel onRemoved fired for unknown or duplicate entity {id}`)
+	assert(lateReg[2].clientState[id] == nil, `[seed={SEED}] late unrel clientState[{id}] still set during onRemoved`)
+	knownLateUnrel[id] = nil
+end)
+
 local function flushChecked()
 	lastFlushRelSends = 0
 	lastFlushUnrelSends = 0
@@ -301,6 +385,10 @@ local function drainReliable()
 		local pkt = table.remove(reliableQueue, 1) :: buffer
 		assert(clientReliableCb ~= nil, "missing reliable callback")
 		clientReliableCb(pkt)
+		if lateHydrated then
+			assert(lateReliableCb ~= nil, "missing late reliable callback")
+			lateReliableCb(pkt)
+		end
 	end
 end
 
@@ -323,9 +411,12 @@ local function randomModel(): ModelState
 end
 
 local function writeValidPrefix(bad: buffer, chId: number, targetId: number)
+	-- pick a seq strictly newer than client's lastSeq so pass-1 bypasses always mutate state
+	local prefixSeq = bit32.band((cliReg[chId].clientSeq[targetId] or 0) + 1, 0xFFFF)
 	buffer.writeu8(bad, 0, chId)
 	buffer.writeu32(bad, 1, targetId)
-	buffer.writeu32(bad, 5, 0xFFFFFFFF)
+	buffer.writeu16(bad, 5, prefixSeq)
+	buffer.writeu32(bad, 7, 0xFFFFFFFF)
 	local payload = buffer.create(stateSize)
 	encodeModelState(chId, {
 		hp = 250,
@@ -333,7 +424,7 @@ local function writeValidPrefix(bad: buffer, chId: number, targetId: number)
 		x = 99.5,
 		pos = roblox.Vector3.new(7, 8, 9),
 	}, payload)
-	buffer.copy(bad, 9, payload, 0, stateSize)
+	buffer.copy(bad, HEADER_SIZE, payload, 0, stateSize)
 end
 
 local function checkFuzzMalformed()
@@ -344,28 +435,30 @@ local function checkFuzzMalformed()
 	local remsBefore = remCallbacks
 
 	if mode == 1 then
-		local badLens = { 0, 4, 8, 10, 12, 64 }
+		local badLens = { 0, 4, 10, 12, 14, 64 }
 		local badLen = badLens[rng(#badLens)]
 		local bad = buffer.create(badLen)
-		if badLen >= 9 then
+		if badLen >= HEADER_SIZE then
 			buffer.writeu8(bad, 0, rng(2))
 			buffer.writeu32(bad, 1, rng(ID_POOL))
-			buffer.writeu32(bad, 5, 0)
+			buffer.writeu16(bad, 5, 1)
+			buffer.writeu32(bad, 7, 0)
 		end
 		clientReliableCb(bad)
 	else
-		-- corrupt multi-record batch: valid 28 B keyframe + bad tail must drop atomically
+		-- corrupt multi-record batch: valid 30 B keyframe + bad tail must drop atomically
 		local chId = rng(2)
 		local targetId = rng(ID_POOL)
 		local snapBefore = snapshotClientState(chId)
-		local tailLen = if mode == 2 then 5 elseif mode == 3 then 9 else 1
+		local tailLen = if mode == 2 then 5 elseif mode == 3 then HEADER_SIZE else 1
 		local bad = buffer.create(FULL_RECORD_SIZE + tailLen)
 		writeValidPrefix(bad, chId, targetId)
 		if mode == 3 then
-			-- exact 9-byte bad-mask record (0 payload bytes, invalid bit 0x10)
+			-- exact 11-byte bad-mask record (0 payload bytes, invalid bit 0x10)
 			buffer.writeu8(bad, FULL_RECORD_SIZE, chId)
 			buffer.writeu32(bad, FULL_RECORD_SIZE + 1, targetId)
-			buffer.writeu32(bad, FULL_RECORD_SIZE + 5, INVALID_MASK_BIT)
+			buffer.writeu16(bad, FULL_RECORD_SIZE + 5, 1)
+			buffer.writeu32(bad, FULL_RECORD_SIZE + 7, INVALID_MASK_BIT)
 		end
 		clientReliableCb(bad)
 		local snapAfter = snapshotClientState(chId)
@@ -387,6 +480,59 @@ local function checkFuzzMalformed()
 	assert(remCallbacks == remsBefore, `[seed={SEED}] corrupt batch mode={mode} fired onRemoved`)
 end
 
+local function replayOldUnreliable()
+	if #replayRing == 0 then
+		return
+	end
+	counts.replays += 1
+	local old = replayRing[rng(#replayRing)]
+	assert(clientUnreliableCb ~= nil, "missing unreliable callback")
+	local subsBefore = subCallbacks
+	local snapBefore = snapshotClientState(2)
+	local seqBefore: { [number]: number } = {}
+	for id = 1, ID_POOL do
+		seqBefore[id] = cliReg[2].clientSeq[id]
+	end
+	clientUnreliableCb(old)
+	-- verify clientSeq never regresses, unchanged seq never mutates bytes, and destroyed entities never resurrect
+	local snapAfter = snapshotClientState(2)
+	for id = 1, ID_POOL do
+		local b = snapBefore[id]
+		local a = snapAfter[id]
+		local s0 = seqBefore[id]
+		local s1 = cliReg[2].clientSeq[id]
+		if s0 ~= nil then
+			assert(s1 ~= nil, `[seed={SEED}] replay cleared clientSeq[{id}]`)
+			if s1 == s0 then
+				if b ~= nil then
+					assert(a ~= nil, `[seed={SEED}] replay deleted live unrel entity {id}`)
+					assert(
+						buffersMatch(b, a, stateSize),
+						`[seed={SEED}] replay overwrote live unrel entity {id} at same seq {s0}`
+					)
+				end
+			else
+				local diff = bit32.band(s1 - s0, 0xFFFF)
+				assert(diff > 0 and diff < 0x8000, `[seed={SEED}] replay regressed clientSeq[{id}] from {s0} to {s1}`)
+			end
+		end
+		if seqBefore[id] ~= nil and b == nil and unrelModel[id] == nil then
+			-- destroyed entity whose tombstone client already processed must never resurrect
+			assert(a == nil, `[seed={SEED}] replay resurrected destroyed unrel entity {id}`)
+		end
+	end
+	if lateHydrated and lateUnreliableCb then
+		lateUnreliableCb(old)
+	end
+	if subsBefore < subCallbacks then
+		for id = 1, ID_POOL do
+			if snapBefore[id] == nil and snapAfter[id] ~= nil then
+				assert(unrelModel[id] ~= nil, `[seed={SEED}] replay fired subscribe for dead entity {id}`)
+			end
+		end
+	end
+end
+
 local function checkQuiescentInvariants()
 	-- destroyed entities must be gone from clientState on both lanes
 	for id = 1, ID_POOL do
@@ -404,6 +550,29 @@ local function checkQuiescentInvariants()
 			assert(cliReg[2].clientState[id] == nil, `[seed={SEED}] unrel leak: clientState[{id}] survived destroy`)
 			assert(not knownUnrel[id], `[seed={SEED}] unrel leak: knownUnrel[{id}] stayed true after destroy`)
 		end
+
+		if lateHydrated then
+			if relModel[id] == nil then
+				assert(
+					lateReg[1].clientState[id] == nil,
+					`[seed={SEED}] late rel leak: clientState[{id}] survived destroy`
+				)
+			else
+				local lbuf = lateReg[1].clientState[id]
+				assert(lbuf ~= nil, `[seed={SEED}] late rel missing live entity {id}`)
+				encodeModelState(1, relModel[id], modelScratch)
+				assert(
+					buffersMatch(lbuf, modelScratch, stateSize),
+					`[seed={SEED}] late rel state mismatch for entity {id}`
+				)
+			end
+			if unrelModel[id] == nil then
+				assert(
+					lateReg[2].clientState[id] == nil,
+					`[seed={SEED}] late unrel leak: clientState[{id}] survived destroy`
+				)
+			end
+		end
 	end
 
 	-- server registry matches model
@@ -413,9 +582,36 @@ local function checkQuiescentInvariants()
 	end
 end
 
+local function hydrateLateClient()
+	flushChecked()
+	drainReliable()
+	counts.lateJoins += 1
+	local beforeCount = lateSnapshotCount
+	lateHydrated = true
+	lateClient.Channel.requestSync()
+	lateClient.Channel.requestSync() -- duplicate ready must send 0 extra snapshots
+	assert(
+		lateSnapshotCount >= beforeCount + 1 and lateSnapshotCount <= beforeCount + 2,
+		`[seed={SEED}] expected 1-2 per-channel late snapshots, got {lateSnapshotCount - beforeCount}`
+	)
+	-- verify live unreliable entities also hydrated byte-for-byte
+	for id = 1, ID_POOL do
+		if unrelModel[id] ~= nil then
+			local lbuf = lateReg[2].clientState[id]
+			assert(lbuf ~= nil, `[seed={SEED}] late unrel missing live entity {id} right after hydration`)
+			encodeModelState(2, unrelModel[id], modelScratch)
+			assert(
+				buffersMatch(lbuf, modelScratch, stateSize),
+				`[seed={SEED}] late unrel state mismatch for entity {id} right after hydration`
+			)
+		end
+	end
+	checkQuiescentInvariants()
+end
+
 local function runBurstUnreliable()
 	counts.bursts += 1
-	local burstCount = 36 + rng(ID_POOL - 36) -- 36..45 entities -> >= 1,008 B keyframes > 900 B MTU
+	local burstCount = 36 + rng(ID_POOL - 36) -- 37..45 entities -> >= 1,110 B keyframes > 900 B MTU
 	for id = 1, burstCount do
 		local m = randomModel()
 		local old = unrelHandles[id]
@@ -431,7 +627,28 @@ local function runBurstUnreliable()
 	flushChecked()
 end
 
+-- inject ambient unseen unreliable delta before any keyframe arrives on client/lateClient
+do
+	local hpMask = bit32.lshift(1, cliReg[2].compiled.fieldsByName.hp.index)
+	local delta = buffer.create(12)
+	buffer.writeu8(delta, 0, 2)
+	buffer.writeu32(delta, 1, 999)
+	buffer.writeu16(delta, 5, 1)
+	buffer.writeu32(delta, 7, hpMask)
+	buffer.writeu8(delta, 11, 77)
+	assert(clientUnreliableCb ~= nil and lateUnreliableCb ~= nil, "missing unreliable callbacks")
+	clientUnreliableCb(delta)
+	lateUnreliableCb(delta)
+	assert(cliReg[2].clientState[999] == nil, `[seed={SEED}] unseen delta allocated zeroed clientState on client`)
+	assert(lateReg[2].clientState[999] == nil, `[seed={SEED}] unseen delta allocated zeroed clientState on lateClient`)
+end
+
 for step = 1, STEPS do
+	-- hydrate lateClient halfway through after ambient traffic & unseen deltas
+	if step == 750 and not lateHydrated then
+		hydrateLateClient()
+	end
+
 	local action = rng(100)
 	local isUnrel = rng(2) == 2
 	local id = rng(ID_POOL)
@@ -439,7 +656,7 @@ for step = 1, STEPS do
 	local model = if isUnrel then unrelModel else relModel
 	local handles = if isUnrel then unrelHandles else relHandles
 
-	if action <= 24 then
+	if action <= 22 then
 		counts.creates += 1
 		local m = randomModel()
 		local old = handles[id]
@@ -451,7 +668,7 @@ for step = 1, STEPS do
 		end
 		handles[id] = ch:create(id, m)
 		model[id] = m
-	elseif action <= 46 then
+	elseif action <= 42 then
 		counts.sets += 1
 		local h = handles[id]
 		if h and model[id] then
@@ -475,7 +692,7 @@ for step = 1, STEPS do
 				m.pos = pos
 			end
 		end
-	elseif action <= 60 then
+	elseif action <= 55 then
 		counts.destroys += 1
 		local h = handles[id]
 		if h then
@@ -487,9 +704,8 @@ for step = 1, STEPS do
 			handles[id] = nil
 			model[id] = nil
 		end
-	elseif action <= 68 then
+	elseif action <= 62 then
 		counts.staleOps += 1
-		-- dead and overwritten handles must stay no-ops
 		if #staleHandles > 0 then
 			local entry = staleHandles[rng(#staleHandles)]
 			if rng(2) == 1 then
@@ -498,9 +714,8 @@ for step = 1, STEPS do
 				entry.handle:set("hp", rng(255))
 			end
 		end
-	elseif action <= 76 then
+	elseif action <= 70 then
 		counts.sameSets += 1
-		-- SetSameField across all 4 field types (including f16 1.0 -> 1.0001 tie) must emit 0 bytes
 		flushChecked()
 		local h = handles[id]
 		local m = model[id]
@@ -512,15 +727,17 @@ for step = 1, STEPS do
 			flushChecked()
 			assert(lastFlushBytes == 0, `[seed={SEED}] SetSameField emitted {lastFlushBytes} bytes on clean flush`)
 		end
-	elseif action <= 84 then
+	elseif action <= 78 then
 		counts.flushes += 1
 		flushChecked()
 		if rng(100) <= 65 then
 			drainReliable()
 			checkQuiescentInvariants()
 		end
-	elseif action <= 89 then
+	elseif action <= 83 then
 		runBurstUnreliable()
+	elseif action <= 90 then
+		replayOldUnreliable()
 	elseif action <= 96 then
 		checkFuzzMalformed()
 	else
@@ -538,6 +755,49 @@ for step = 1, STEPS do
 	end
 end
 
+-- verify u16 wrap-around replay safety deterministically (65534 -> 65535 -> 0 -> 1, replay 65535 dropped)
+do
+	local savedDrop = dropUnreliableRate
+	dropUnreliableRate = 0 -- guarantee client sees all 4 packets before replaying stale 65535
+	local wrapId = 46 -- outside ID_POOL so no prior random seq interferes
+	srvReg[2].entitySeq[wrapId] = 65533
+	local m1 = randomModel()
+	m1.hp = 100
+	local wh = unrelSrv:create(wrapId, m1)
+	flushChecked() -- seq 65534
+
+	m1.hp = 111
+	wh:set("hp", 111)
+	flushChecked() -- seq 65535
+	local staleWrapBuf = replayRing[replayHead]
+
+	m1.hp = 222
+	wh:set("hp", 222)
+	flushChecked() -- seq 0
+
+	m1.hp = 233
+	wh:set("hp", 233)
+	flushChecked() -- seq 1
+	drainReliable()
+	dropUnreliableRate = savedDrop
+
+	assert(clientUnreliableCb ~= nil, "missing unreliable callback")
+	local beforeWrapSnap = copyBuffer(cliReg[2].clientState[wrapId], stateSize)
+	assert(cliReg[2].clientSeq[wrapId] == 1, `[seed={SEED}] wrap setup did not reach seq 1`)
+	clientUnreliableCb(staleWrapBuf) -- replay seq 65535 must drop across wrap
+	assert(
+		cliReg[2].clientState[wrapId] ~= nil
+			and cliReg[2].clientSeq[wrapId] == 1
+			and buffersMatch(beforeWrapSnap, cliReg[2].clientState[wrapId], stateSize),
+		`[seed={SEED}] stale seq 65535 overwrote wrapped state`
+	)
+
+	-- destroy wrapId cleanly before final invariant check
+	wh:destroy()
+	flushChecked()
+	drainReliable()
+end
+
 -- final drain and full convergence check
 flushChecked()
 drainReliable()
@@ -552,7 +812,7 @@ assert(
 )
 
 print(
-	`channel destroy/batch PBT passed (seed={SEED}, steps={STEPS}, maxUnrel={maxUnrelChunkBytes}B, multiChunk={counts.multiChunkFlushes}, `
+	`channel destroy/batch/order PBT passed (seed={SEED}, steps={STEPS}, maxUnrel={maxUnrelChunkBytes}B, multiChunk={counts.multiChunkFlushes}, `
 		.. `creates={counts.creates}, sets={counts.sets}, sameSets={counts.sameSets}, destroys={counts.destroys}, `
-		.. `staleOps={counts.staleOps}, flushes={counts.flushes}, bursts={counts.bursts}, fuzz={counts.fuzzMalformed}, resyncs={counts.resyncs})`
+		.. `staleOps={counts.staleOps}, flushes={counts.flushes}, bursts={counts.bursts}, replays={counts.replays}, lateJoins={counts.lateJoins}, fuzz={counts.fuzzMalformed}, resyncs={counts.resyncs})`
 )

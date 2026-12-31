@@ -107,6 +107,33 @@ do
 	)
 	local validCh = { sendChannel = function() end, onChannel = function() end }
 	assert(Transport.assertValidChannel(validCh) == validCh, "valid channel transport rejected")
+	local okOpt1, errOpt1 = pcall(Transport.assertValidChannel, {
+		sendChannel = function() end,
+		onChannel = function() end,
+		sendChannelToClient = 123,
+	})
+	assert(
+		not okOpt1 and string.find(tostring(errOpt1), "sendChannelToClient", 1, true) ~= nil,
+		"channel transport validation accepted non-function sendChannelToClient"
+	)
+	local okOpt2, errOpt2 = pcall(Transport.assertValidChannel, {
+		sendChannel = function() end,
+		onChannel = function() end,
+		sendChannelReady = "bad",
+	})
+	assert(
+		not okOpt2 and string.find(tostring(errOpt2), "sendChannelReady", 1, true) ~= nil,
+		"channel transport validation accepted non-function sendChannelReady"
+	)
+	local okOpt3, errOpt3 = pcall(Transport.assertValidChannel, {
+		sendChannel = function() end,
+		onChannel = function() end,
+		onChannelReady = true,
+	})
+	assert(
+		not okOpt3 and string.find(tostring(errOpt3), "onChannelReady", 1, true) ~= nil,
+		"channel transport validation accepted non-function onChannelReady"
+	)
 
 	local modulePaths = {
 		{ key = "Sanitizer", path = "src/Serialization/Sanitizer.luau" },
@@ -146,6 +173,7 @@ do
 
 	local function makeMockRS()
 		local children: { [string]: any } = {}
+		local mockRemotePlayer = { name = "remote-player" }
 		local function makeNode(className: string, name: string?)
 			local nodeChildren: { [string]: any } = {}
 			local onServerEvent = makeSignal()
@@ -165,7 +193,7 @@ do
 					return nodeChildren[childName]
 				end,
 				FireServer = function(_, payload)
-					onServerEvent:fire({ name = "remote-player" }, payload)
+					onServerEvent:fire(mockRemotePlayer, payload)
 				end,
 				FireClient = function(_, _player, payload)
 					onClientEvent:fire(payload)
@@ -208,11 +236,17 @@ do
 	local function loadSatset(isServer: boolean, players: { any }, rs: any, instanceApi: any, forbidRS: boolean)
 		local postSim = makeSignal()
 		local playerRemoving = makeSignal()
+		local deferred: { () -> () } = {}
 		local rsHits = 0
 		local instHits = 0
 		local env = table.clone(getfenv(0) :: any)
 		env.print = function() end
 		env.warn = function() end
+		env.task = {
+			defer = function(fn: () -> ())
+				table.insert(deferred, fn)
+			end,
+		}
 		env.Instance = {
 			new = function(cls: string)
 				instHits += 1
@@ -334,6 +368,15 @@ do
 			flush = function()
 				postSim:fire()
 			end,
+			drainDeferred = function()
+				while #deferred > 0 do
+					local fn = table.remove(deferred, 1) :: () -> ()
+					fn()
+				end
+			end,
+			firePlayerRemoving = function(player: any)
+				playerRemoving:fire(player)
+			end,
 			getRsHits = function()
 				return rsHits
 			end,
@@ -454,13 +497,40 @@ do
 		assert(aGot.unrel[1] == 60 and #bGot.unrel == 0, "full-injected unreliable mismatch")
 		assert(aGot.chRel[1] == 95 and aGot.chRel[2] == 82, "full-injected reliable channel mismatch")
 		assert(bGot.chUnrel[1] == 7 and bGot.chUnrel[2] == 9, "full-injected unreliable channel mismatch")
+
+		-- late joiner hydrates through injected channelTransport without touching ReplicatedStorage
+		local pLate: any = { name = "late" }
+		table.insert(players, pLate)
+		local cliLate = loadSatset(false, players, nil, nil, true)
+		local cliLateT = net:addClient(pLate)
+		cliLate.Satset.start({ transport = cliLateT, channelTransport = cliLateT:channelTransport() })
+		local lDefs = mkDefs(cliLate.Satset)
+		local lateGot = { chRel = {}, chUnrel = {} }
+		lDefs.chRel:subscribe(function(_, st)
+			table.insert(lateGot.chRel, st.hp)
+		end)
+		lDefs.chUnrel:subscribe(function(_, st)
+			table.insert(lateGot.chUnrel, st.sp)
+		end)
+		cliLate.Channel.requestSync()
+		cliLate.Channel.requestSync() -- duplicate ready is ignored
+		assert(
+			#lateGot.chRel == 1 and lateGot.chRel[1] == 82,
+			"full-injected late joiner missed reliable channel snapshot"
+		)
+		assert(
+			#lateGot.chUnrel == 1 and lateGot.chUnrel[1] == 9,
+			"full-injected late joiner missed unreliable channel snapshot"
+		)
 		assert(
 			srv.getRsHits() == 0
 				and srv.getInstHits() == 0
 				and cliA.getRsHits() == 0
 				and cliA.getInstHits() == 0
 				and cliB.getRsHits() == 0
-				and cliB.getInstHits() == 0,
+				and cliB.getInstHits() == 0
+				and cliLate.getRsHits() == 0
+				and cliLate.getInstHits() == 0,
 			"runtime-agnostic mode touched ReplicatedStorage or Instance.new"
 		)
 	end
@@ -649,6 +719,47 @@ do
 		sCh:create(3, { hp = 66 })
 		srv.flush()
 		assert(gotPkt == 55 and gotCh == 66, "default Roblox mode packet or channel delivery failed")
+
+		-- End-to-end Bridge auto-ready (task.defer), FireClient hydration, anti-spam, and PlayerRemoving cleanup
+		local lateCli = loadSatset(false, {}, rs, inst, false)
+		lateCli.Satset.start()
+		local lateCh = lateCli.Satset.defineChannel({
+			name = "DCh",
+			schema = { hp = lateCli.Satset.Types.u8 },
+			unreliable = false,
+			resyncInterval = math.huge,
+		})
+		local lateGot = 0
+		lateCh:subscribe(function(_, st)
+			lateGot = st.hp
+		end)
+		local snapSends = 0
+		local chRel = folder._children.__SatsetChannelReliable
+		local origFireClient = chRel.FireClient
+		chRel.FireClient = function(self, player, payload)
+			snapSends += 1
+			return origFireClient(self, player, payload)
+		end
+		lateCli.drainDeferred()
+		assert(snapSends == 1 and lateGot == 66, "Bridge auto-ready did not hydrate late client")
+		chRel:FireServer() -- duplicate ready must be ignored
+		assert(snapSends == 1, "Bridge onChannelReady did not ignore duplicate ready")
+		srv.firePlayerRemoving({ name = "remote-player" })
+		-- confirm removePlayer cleared hydratedPlayers for the exact player object used by FireServer
+		local remotePlayer = { name = "remote-player-2" }
+		local origFireServer = chRel.FireServer
+		chRel.FireServer = function(self)
+			self.OnServerEvent:fire(remotePlayer)
+		end
+		chRel:FireServer()
+		assert(snapSends == 2, "second player did not hydrate over Bridge")
+		chRel:FireServer()
+		assert(snapSends == 2, "second player duplicate ready was not ignored")
+		srv.firePlayerRemoving(remotePlayer)
+		chRel:FireServer()
+		assert(snapSends == 3, "PlayerRemoving did not call Channel.removePlayer")
+		chRel.FireServer = origFireServer
+		chRel.FireClient = origFireClient
 	end
 end
 
