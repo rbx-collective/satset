@@ -62,6 +62,8 @@ jobs:
             tests/channel-server.luau \
             tests/channel-client.luau \
             tests/channel-destroy-pbt.luau \
+            tests/channel-visibility.luau \
+            tests/channel-visibility-pbt.luau \
             tests/wire-golden.luau; do
             echo "Running $test_file..."
             lune run "$test_file"

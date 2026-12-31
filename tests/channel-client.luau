@@ -67,6 +67,9 @@ local CoreConnection = origRequire("../src/Core/Connection")
 coreDir.Connection = { __module = CoreConnection }
 
 scriptTree.Parent = networkingDir
+local Group = origRequire("../src/Networking/Group")
+networkingDir.Group = { __module = Group }
+
 local Channel = origRequire("../src/Networking/Channel")
 networkingDir.Channel = { __module = Channel }
 
