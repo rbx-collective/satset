@@ -172,11 +172,15 @@ end
 	end
 end
 
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+
 @native local function processQueueClient()
 	if clientQueueUnr.QueueSize >= 1 then --unreliable
 		local buff = getBatchedBuffer(clientQueueUnr)
 		local inst = clientQueueUnr.Instances
 		local hasInst = #inst > 0
+		__satsetDebugStats.clientSendCalls += 1
+		__satsetDebugStats.clientRawBytes += buffer.len(buff)
 		if hasInst then
 			internalUnreliable:FireServer(buff, inst)
 		else
@@ -189,6 +193,8 @@ end
 		local buff = getBatchedBuffer(clientQueue)
 		local inst = clientQueue.Instances
 		local hasInst = #inst > 0
+		__satsetDebugStats.clientSendCalls += 1
+		__satsetDebugStats.clientRawBytes += buffer.len(buff)
 		if hasInst then
 			internalRemote:FireServer(buff, inst)
 		else
@@ -880,6 +886,18 @@ end
 
 --Public--
 local QuickNet = {}
+
+function QuickNet.resetDebugStats()
+	__satsetDebugStats.clientSendCalls = 0
+	__satsetDebugStats.clientRawBytes = 0
+end
+
+function QuickNet.getDebugStats(): { [string]: number }
+	return {
+		clientSendCalls = __satsetDebugStats.clientSendCalls,
+		clientRawBytes = __satsetDebugStats.clientRawBytes,
+	}
+end
 QuickNet.Data = DataTypes
 local enumItems = Serialize.enumItems
 local enumItemsByEnum = Serialize.enumItemsByEnum

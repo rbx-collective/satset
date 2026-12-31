@@ -15,6 +15,7 @@ const Buffers_FreeWriter = Buffers.FreeWriter
 const Buffers_Finalize = Buffers.Finalize
 
 const Bridge = {}
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
 
 local reliablePlayerWriters: { [Player]: Buffers.Writer } = {}
 local unreliablePlayerWriters: { [Player]: Buffers.Writer } = {}
@@ -140,6 +141,8 @@ function Bridge.FlushAll()
 			clientReliableWriter = nil
 			if writer.cursor > 0 then
 				const packetBuffer, instances = Buffers_Finalize(writer)
+				__satsetDebugStats.clientSendCalls += 1
+				__satsetDebugStats.clientRawBytes += buffer.len(packetBuffer)
 				reliableRemote:FireServer(packetBuffer, instances)
 			end
 			Buffers_FreeWriter(writer)
@@ -150,6 +153,8 @@ function Bridge.FlushAll()
 			clientUnreliableWriter = nil
 			if writer.cursor > 0 then
 				const packetBuffer, instances = Buffers_Finalize(writer)
+				__satsetDebugStats.clientSendCalls += 1
+				__satsetDebugStats.clientRawBytes += buffer.len(packetBuffer)
 				unreliableRemote:FireServer(packetBuffer, instances)
 			end
 			Buffers_FreeWriter(writer)
@@ -157,6 +162,18 @@ function Bridge.FlushAll()
 	end
 
 	isFlushing = false
+end
+
+function Bridge.resetDebugStats()
+	__satsetDebugStats.clientSendCalls = 0
+	__satsetDebugStats.clientRawBytes = 0
+end
+
+function Bridge.getDebugStats(): { [string]: number }
+	return {
+		clientSendCalls = __satsetDebugStats.clientSendCalls,
+		clientRawBytes = __satsetDebugStats.clientRawBytes,
+	}
 end
 
 function Bridge.ClientWriter(isReliable: boolean): Buffers.Writer

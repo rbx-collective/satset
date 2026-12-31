@@ -102,6 +102,20 @@ local function assertPlayer(player: any): Player
 	return instance :: Player
 end
 
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+
+function Transport.resetDebugStats(): ()
+	__satsetDebugStats.clientSendCalls = 0
+	__satsetDebugStats.clientRawBytes = 0
+end
+
+function Transport.getDebugStats(): { [string]: number }
+	return {
+		clientSendCalls = __satsetDebugStats.clientSendCalls,
+		clientRawBytes = __satsetDebugStats.clientRawBytes,
+	}
+end
+
 local function sendBatchToServer(lane: Lane, frames: Batch): ()
 	local ids: any = frames.ids
 
@@ -109,6 +123,7 @@ local function sendBatchToServer(lane: Lane, frames: Batch): ()
 		ids = frames.singleId
 	end
 
+	__satsetDebugStats.clientSendCalls += 1
 	Bridge.remote(lane):FireServer(frames.count, ids, frames.payloads)
 
 	if Config.stats then
@@ -162,6 +177,8 @@ local function sendPackedToServer(
 ): ()
 	local head = Protocol.packBatch(id, count, flags)
 
+	__satsetDebugStats.clientSendCalls += 1
+	__satsetDebugStats.clientRawBytes += buffer.len(payloads)
 	Bridge.remote(lane):FireServer(head, payloads)
 
 	if Config.stats then
@@ -275,6 +292,10 @@ local function encodePackedOne(unit: any, payload: any): buffer
 end
 
 local function sendOneToServer(lane: Lane, id: number, payload: any): ()
+	__satsetDebugStats.clientSendCalls += 1
+	if typeof(payload) == "buffer" then
+		__satsetDebugStats.clientRawBytes += buffer.len(payload)
+	end
 	Bridge.remote(lane):FireServer(Protocol.SINGLE, id, payload)
 	bumpSentDirect()
 end
@@ -282,6 +303,8 @@ end
 local function sendPackedOneToServer(lane: Lane, id: number, unit: any, payload: any): ()
 	local payloads = encodePackedOne(unit, payload)
 
+	__satsetDebugStats.clientSendCalls += 1
+	__satsetDebugStats.clientRawBytes += buffer.len(payloads)
 	Bridge.remote(lane):FireServer(Protocol.PACKED_SINGLE, id, payloads)
 	bumpSentPackedDirect(payloads)
 end

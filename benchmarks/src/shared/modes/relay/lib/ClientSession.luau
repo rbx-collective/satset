@@ -15,6 +15,19 @@ local StateQueue = require(if script then script.Parent.internal.StateQueue else
 local Timestamps = require(if script then script.Parent.internal.Timestamps else "./internal/Timestamps")
 
 local activeSessions = {}
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+
+local function resetDebugStats()
+    __satsetDebugStats.clientSendCalls = 0
+    __satsetDebugStats.clientRawBytes = 0
+end
+
+local function getDebugStats()
+    return {
+        clientSendCalls = __satsetDebugStats.clientSendCalls,
+        clientRawBytes = __satsetDebugStats.clientRawBytes,
+    }
+end
 local MAXIMUM_NAMED_SESSIONS = 8
 local MAXIMUM_CALL_ID = 4_294_967_295
 local MAXIMUM_READINESS_COUNTER = 4_294_967_295
@@ -800,6 +813,14 @@ local function create(definition, options)
 
     local function fire(event, ...)
         local transport = if event.delivery == "Unreliable" then unreliableRemote else remote
+        local firstArg = select(1, ...)
+        if typeof(firstArg) == "buffer" then
+            __satsetDebugStats.clientSendCalls += 1
+            __satsetDebugStats.clientRawBytes += buffer.len(firstArg)
+        elseif type(firstArg) == "number" then
+            __satsetDebugStats.clientSendCalls += 1
+            __satsetDebugStats.clientRawBytes += 1
+        end
         transport:FireServer(event.id, ...)
     end
 
@@ -955,6 +976,8 @@ local function create(definition, options)
             local ok = if references == nil then pcall(transport.FireServer, transport, 0, packet)
                 else pcall(transport.FireServer, transport, 0, packet, table.unpack(references, 1, references.n))
             if ok then
+                __satsetDebugStats.clientSendCalls += 1
+                __satsetDebugStats.clientRawBytes += buffer.len(packet)
                 count("sendHandoffs")
             else
                 count("transportFailures", nil, nil, delivery)
@@ -1977,4 +2000,4 @@ local function create(definition, options)
     }), nil
 end
 
-return table.freeze({ create = create })
+return table.freeze({ create = create, resetDebugStats = resetDebugStats, getDebugStats = getDebugStats })

@@ -28,15 +28,15 @@ Studio and headless CPU benchmarks run separately so CI can refresh CPU numbers 
 
 ## Studio Benchmarks
 
-Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in moving and static modes.
+Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in three clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox `v1.11.0` (`1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox and `1.39x` for Warp).
 
 ![Satset Studio Benchmarks](docs/assets/benchmarks-studio.png)
 
-Full tables live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Studio captures are in [moving-benchmark.json](benchmarks/moving-benchmark.json) and [static-benchmark.json](benchmarks/static-benchmark.json).
+Full tables live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Studio captures are in [moving-benchmark.json](benchmarks/moving-benchmark.json), [static-benchmark.json](benchmarks/static-benchmark.json), and [studio-spreads.json](benchmarks/studio-spreads.json).
 
 ## Headless CPU Benchmarks
 
-The five libraries that run without Roblox runtime APIs execute in [benchmarks/cpu/benchmark.py](benchmarks/cpu/benchmark.py) under Luau `0.751 --codegen -O2` and `zstd -1`. GitHub Actions publishes the chart and JSON to the `assets` branch on each push to `main`.
+The six libraries that run without Roblox runtime APIs (`Satset`, `BlinkBlox`, `NetRay-Compile`, `Ion v0.2`, `Blink`, and `Courier`) execute in [benchmarks/cpu/benchmark.py](benchmarks/cpu/benchmark.py) under Luau `0.751 --codegen -O2` with split `fire`/`flush`/`decode` timings and `zstd -1`/`zstd -3` wire sizes. GitHub Actions publishes the chart and JSON to the `assets` branch on each push to `main`.
 
 ![Satset Headless CPU Benchmarks](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmarks.png)
 
