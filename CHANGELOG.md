@@ -4,14 +4,31 @@ All notable changes to Satset will be documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned per [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0-rc.1] - 2026-12-31
+
+Pre-release for the 0.8.0 Channel state replication pass while Channel benchmarks (#59) run. Packet wire bytes and hot paths match 0.7.0.
+
+### Added
+
+- **Channel removal hook.** Added `Channel:onRemoved(callback)` on the client (#60, closes #55).
+- **Late-join hydration.** Added `Channel.syncPlayer()`, `Channel.requestSync()`, `Channel.removePlayer()`, and optional client-targeted hooks on `ChannelTransport` over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
+- **Channel visibility scoping.** Added `ChannelConfig.group`, `channel:create(id, data?, target?)`, and `entity:setAudience(target?)` for `Group` and per-`Player` scoping with a global-only fast path (#64, closes #58).
+
+### Changed
+
+- **Channel frame batching and no-op skips.** Batched reliable channel updates per frame, split unreliable flushes at 900 bytes, skipped byte-unchanged `entity:set()` writes, and validated full batches before mutating `clientState` (#61, closes #56).
+- **Channel wire header sequence.** Extended the channel header from 9 to 11 bytes with a wrapping `u16` per-entity sequence so clients drop stale unreliable frames and unseen deltas (#63, closes #57).
+- **Release notes workflow.** Restored the `### New Contributors` heading in `.github/workflows/release.yml`.
+
+### Fixed
+
+- **Channel destroy replication.** `entity:destroy()` sends an 11-byte reliable tombstone (`mask == 0`), clears `clientState` before `:onRemoved()`, keeps bounded tombstone sequences on unreliable channels, and ignores dead-handle calls (#60, #63, closes #55, #57).
+
 ## [0.7.0] - 2026-12-31
 
 > **Satset 0.7.0 is here 🥳 ringing in 2027 with faster hot paths. 2027 resolution: drop frame times, never drop frames, and leave 64 KB ghost streams back in 2026 🎆🎉**
 
-This release focuses on hot-path CPU speedups across serialization, batching,
-and dispatch, adds runtime-agnostic transport injection for both packets and
-channels, fixes a per-player stream leak in `fireClient`, and standardizes API
-terminology. Wire format remains bit-identical to `0.6.0`.
+This release focuses on hot-path CPU speedups across serialization, batching, and dispatch, adds runtime-agnostic transport injection for both packets and channels, fixes a per-player stream leak in `fireClient`, and standardizes API terminology. Wire format remains bit-identical to `0.6.0`.
 
 ### Added
 

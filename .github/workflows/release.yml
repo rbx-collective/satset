@@ -79,11 +79,13 @@ jobs:
           awk '
             /^## New Contributors/ { in_section = 1; next }
             in_section && (/^## / || /^\*\*Full Changelog\*\*/) { exit }
-            in_section { print }
+            in_section && NF { print }
           ' /tmp/generated_notes.md > /tmp/new_contributors.md
           if [ -s /tmp/new_contributors.md ]; then
             {
               echo 'section<<EOF'
+              echo ""
+              echo "### New Contributors"
               echo ""
               cat /tmp/new_contributors.md
               echo 'EOF'
