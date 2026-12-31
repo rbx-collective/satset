@@ -91,6 +91,9 @@ local function makeSide(isServer: boolean, clockRef: { now: number })
 	coreDir.Connection = { __module = CoreConnection }
 
 	scriptTree.Parent = networkingDir
+	local Group = loadChunk("src/Networking/Group.luau", env, "Group")
+	networkingDir.Group = { __module = Group }
+
 	local fn, err = loadstring(channelSrc, if isServer then "ChannelServer" else "ChannelClient")
 	assert(fn, `failed to load Channel: {err}`)
 	setfenv(fn :: any, env)
@@ -162,6 +165,8 @@ lateClient.Channel.mount({
 local reliableQueue: { buffer } = {}
 local replayRing: { buffer } = {}
 local replayHead = 0
+local lateReplayRing: { buffer } = {}
+local lateReplayHead = 0
 local rng = makeRng(SEED)
 local dropUnreliableRate = 35 -- percent
 local lastFlushRelSends = 0
@@ -214,6 +219,8 @@ server.Channel.mount({
 			end
 			-- ambient unreliable broadcasts reach lateClient once connected
 			if lateHydrated and lateUnreliableCb and rng(100) <= 50 then
+				lateReplayHead = (lateReplayHead % MAX_REPLAY_RING) + 1
+				lateReplayRing[lateReplayHead] = copy
 				lateUnreliableCb(payload)
 			end
 		end
@@ -521,8 +528,8 @@ local function replayOldUnreliable()
 			assert(a == nil, `[seed={SEED}] replay resurrected destroyed unrel entity {id}`)
 		end
 	end
-	if lateHydrated and lateUnreliableCb then
-		lateUnreliableCb(old)
+	if lateHydrated and lateUnreliableCb and #lateReplayRing > 0 then
+		lateUnreliableCb(lateReplayRing[rng(#lateReplayRing)])
 	end
 	if subsBefore < subCallbacks then
 		for id = 1, ID_POOL do

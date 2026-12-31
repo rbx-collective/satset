@@ -29,8 +29,11 @@ Returns whether the player is currently in the group.
 
 ### `:destroy()`
 
-Clears the membership and releases the name. Later membership calls and
-`Packet:fireGroup` calls reject the destroyed group.
+Clears the membership and releases the name. Later membership calls,
+`Packet:fireGroup`, `ChannelConfig.group`, `channel:create`, and
+`entity:setAudience` calls reject the destroyed group. Live Channel entities
+already scoped to the group send reliable destroy records to their viewers on
+the next flush.
 
 Calling `destroy` more than once has no effect.
 
@@ -47,4 +50,7 @@ Satset encodes the payload once, then copies the encoded bytes into each
 member's existing packet stream. Reliable and unreliable packets keep their
 normal per-player batching behavior.
 
-Groups do not target Channels yet.
+Groups can also scope [Channels](./channel.md) through `ChannelConfig.group`,
+`channel:create(entityId, initialData, group)`, and `entity:setAudience(group)`.
+Adding a member sends a reliable keyframe on the next flush; removing a member
+or destroying the group sends reliable destroy records to departed viewers.
