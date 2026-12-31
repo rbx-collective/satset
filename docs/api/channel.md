@@ -24,9 +24,9 @@ type ChannelConfig = {
 
 **Server Only.** Creates a stateful entity instance. The first flush sends a full keyframe.
 
-- **entityId**: A unique identifier for the entity (e.g., `player.UserId` or a GUID).
-- **initialData**: Optional initial state.
-- **target**: Optional `Group` or connected `Player` audience. When omitted, the entity uses `config.group` if set, otherwise broadcasts globally. Passing a disconnected `Player` instance creates a silent empty scope; passing a destroyed `Group` (or omitting `target` after `config.group` was destroyed) or an invalid type errors before modifying existing entities.
+- **entityId.** Unique integer identifier in `[0, 4294967295]` (for example, `player.UserId` or a numeric ID). Invalid values error before mutating existing entities.
+- **initialData.** Optional initial state.
+- **target.** Optional `Group` or connected `Player` audience. When omitted, the entity uses `config.group` if set, otherwise broadcasts globally. Passing a disconnected `Player` instance creates a silent empty scope; passing a destroyed `Group` (or omitting `target` after `config.group` was destroyed) or an invalid type errors before modifying existing entities.
 
 ### `:subscribe(callback: (entityId: number, state: table) -> ()): Connection`
 
@@ -54,17 +54,17 @@ Returns a dictionary containing the full current state.
 
 ### `:setAudience(target: (Group | Player)?)`
 
-Changes which clients receive this entity starting at the next flush. Leaving clients receive a reliable destroy record (`mask == 0`), clients entering a scoped audience receive a reliable full keyframe, and staying clients keep their state. Passing `nil` resets the entity to `config.group` if configured (erroring if `config.group` was destroyed), or global broadcast on the channel's configured lane (`unreliable` when `unreliable = true`). Passing a destroyed `Group` or invalid type errors; passing a disconnected `Player` enters an empty scope. Calling `:setAudience()` on a destroyed handle does nothing.
+Changes which clients receive this entity starting at the next flush. Leaving clients receive a reliable destroy section (`kind = 0`), clients entering a scoped audience receive a reliable full keyframe, and staying clients keep their state. Passing `nil` resets the entity to `config.group` if configured (erroring if `config.group` was destroyed), or global broadcast on the channel's configured lane (`unreliable` when `unreliable = true`). Passing a destroyed `Group` or invalid type errors; passing a disconnected `Player` enters an empty scope. Calling `:setAudience()` on a destroyed handle does nothing.
 
 ### `:destroy()`
 
-Marks the entity dead and stops syncing it. If the entity was already flushed to clients, the next flush packs an 11-byte reliable destroy record (`mask == 0`) to every viewer (broadcast once for global entities, or sent per viewer for scoped entities) that deletes client state and notifies `:onRemoved()` listeners. Calling `:destroy()` again or calling `:set()` on a destroyed handle does nothing.
+Marks the entity dead and stops syncing it. If the entity was already flushed to clients, the next flush packs a reliable destroy section (`0xFF` tag, 9-byte header, delta-varint IDs, `kind = 0`) to every viewer (broadcast once for global entities, or sent per viewer for scoped entities) that deletes client state and notifies `:onRemoved()` listeners. Calling `:destroy()` again or calling `:set()` on a destroyed handle does nothing.
 
 ## Module Functions
 
 ### `Channel.syncPlayer(player)`
 
-**Server Only.** Packs one reliable snapshot buffer per non-empty channel containing every alive, synced entity visible to `player` (globally flushed, member of the entity's live `Group`, or targeted directly at `player`) and sends each through `transport.sendChannelToClient(true, player, payload)`. Each record carries the entity's latest `u16` sequence number. Returns immediately if `player` is not a connected `Player` instance (or plain-table mock outside Roblox).
+**Server Only.** Packs one reliable snapshot buffer per non-empty channel containing every alive, synced entity visible to `player` (globally flushed, member of the entity's live `Group`, or targeted directly at `player`) and sends each through `transport.sendChannelToClient(true, player, payload)`. Each section carries the channel's latest wrapping `u32` `batchSeq`, and reliable channels snapshot `prevSentBuffer` when present so pending byte-sub deltas stay consistent. Returns immediately if `player` is not a connected `Player` instance (or plain-table mock outside Roblox).
 
 ### `Channel.requestSync()`
 
