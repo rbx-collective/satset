@@ -15,9 +15,9 @@ struct Entity {
 struct MixedStruct {
     id: u8,
     health: u8,
-    position: vector,
-    velocity: vector,
-    name: string,
+    position: vector<f16>,
+    velocity: vector<f16>,
+    name: string(0..32),
     isRunning: boolean,
     animation: u8,
     team: u8
@@ -27,28 +27,28 @@ event Booleans {
     From: Client,
     Type: Reliable,
     Call: SingleSync,
-    Data: boolean[]
+    Data: boolean[1000]
 }
 
 event Entities {
     From: Client,
     Type: Reliable,
     Call: SingleSync,
-    Data: Entity[]
+    Data: Entity[100]
 }
 
 event Vectors {
     From: Client,
     Type: Reliable,
     Call: SingleSync,
-    Data: vector[]
+    Data: vector<f16>[100]
 }
 
 event Strings {
     From: Client,
     Type: Reliable,
     Call: SingleSync,
-    Data: string[]
+    Data: string(0..32)[100]
 }
 
 event Mixed {

@@ -15,7 +15,7 @@ type MixedStruct = struct {
     health: u8,
     position: Vector3,
     velocity: Vector3,
-    name: string,
+    name: string.binary(0..32),
     isRunning: boolean,
     animation: u8,
     team: u8
@@ -25,28 +25,28 @@ event Booleans = {
     from: Client,
     type: Reliable,
     call: SingleSync,
-    data: boolean[]
+    data: boolean[1000..1000]
 }
 
 event Entities = {
     from: Client,
     type: Reliable,
     call: SingleSync,
-    data: Entity[]
+    data: Entity[100..100]
 }
 
 event Vectors = {
     from: Client,
     type: Reliable,
     call: SingleSync,
-    data: Vector3[]
+    data: Vector3[100..100]
 }
 
 event Strings = {
     from: Client,
     type: Reliable,
     call: SingleSync,
-    data: string[]
+    data: string.binary(0..32)[100..100]
 }
 
 event Mixed = {

@@ -19,8 +19,8 @@ local definition, definitionError = Relay.define({
 						s.struct(
 							s.field("id", s.u8()),
 							s.field("health", s.u8()),
-							s.field("position", s.Vector3F32(-2048, 2048)),
-							s.field("velocity", s.Vector3F32(-2048, 2048)),
+							s.field("position", s.quantizedVector3(-2048, 2048, 0.25)),
+							s.field("velocity", s.quantizedVector3(-2048, 2048, 0.25)),
 							s.field("name", s.string(32)),
 							s.field("isRunning", s.boolean()),
 							s.field("animation", s.u8()),
@@ -40,10 +40,11 @@ local debugStats = {
 	clientRawBytes = 0,
 }
 
--- Mixed carries one struct per send: three outer header bytes plus 31 body bytes plus the
--- name bytes, where the name length holds a two-byte prefix. SingleValue is one u8 payload.
+-- Mixed carries one struct per send: three outer header bytes plus 19 body bytes
+-- (two 6-byte quantizedVector3s) plus the name bytes, where name holds a two-byte prefix.
+-- SingleValue is one u8 payload.
 local function sendBytesMixed(value: { [string]: any }): number
-	return 34 + #value.name
+	return 22 + #value.name
 end
 
 local function sendBytesSingleValue(_value: number): number

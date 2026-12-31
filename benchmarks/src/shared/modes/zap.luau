@@ -25,6 +25,7 @@ for Name in Benches do
 		-- expose here for benchmarkrunner
 		resetDebugStats = ZapAPI.resetDebugStats,
 		getDebugStats = ZapAPI.getDebugStats,
+		wireByteSource = "measured-buffer",
 	}
 end
 

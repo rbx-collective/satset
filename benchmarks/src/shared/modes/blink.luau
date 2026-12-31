@@ -29,6 +29,7 @@ for Name in Benches do
 		-- expose here for benchmarkrunner
 		resetDebugStats = BlinkAPI.resetDebugStats,
 		getDebugStats = BlinkAPI.getDebugStats,
+		wireByteSource = "measured-buffer",
 	}
 end
 
