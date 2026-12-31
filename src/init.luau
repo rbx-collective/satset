@@ -18,7 +18,7 @@ local RunService = game:GetService("RunService")
 
 -- [ Constants ]
 
-local VERSION = "0.8.0-rc.1"
+local VERSION = "0.8.0-rc.2"
 local IS_SERVER = RunService:IsServer()
 
 -- [ State ]
