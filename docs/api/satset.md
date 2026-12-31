@@ -15,7 +15,7 @@ Starts the networking engine. Call it once on both server and client before defi
     - **unreliableThreshold**: (number) Size in bytes before an unreliable stream is committed and a new stream begins. Default is `900`.
     - **maxPacketsPerFrame**: (number) Maximum committed batches sent per frame for each queue. Default is `0` (no cap).
   - **transport**: Optional packet transport implementing `sendToServer`, `sendToClient`, `sendToAllClients`, `onServer`, and `onClient`. Skips creating or awaiting Roblox packet remotes.
-  - **channelTransport**: Optional channel transport implementing `sendChannel` and `onChannel`. Passing both `transport` and `channelTransport` (or calling `Channel.mount()` before `Satset.start()`) runs Satset without touching `ReplicatedStorage` or creating Roblox remotes.
+  - **channelTransport**: Optional channel transport implementing `sendChannel` and `onChannel`, plus optional `sendChannelToClient`, `sendChannelReady`, and `onChannelReady` hooks for late-join hydration. Passing both `transport` and `channelTransport` (or calling `Channel.mount()` before `Satset.start()`) runs Satset without touching `ReplicatedStorage` or creating Roblox remotes.
 
 ### `Satset.definePacket(config: PacketConfig): Packet`
 

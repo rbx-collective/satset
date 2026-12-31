@@ -170,8 +170,8 @@ sequenceDiagram
 
     CH->>CH: _flush()
     alt dirtyMask != 0
-        CH->>CH: encodeDelta(entityData)
-        Note right of CH: Wire: [u8 channelId][u32 entityId][u32 mask][...dirty bytes]
+        CH->>CH: writeDelta(entityData)
+        Note right of CH: Wire: [u8 channelId][u32 entityId][u16 seq][u32 mask][...dirty bytes]
         CH->>BR: payload buffer
         Note over CH,BR: flush runs through the mounted channel adapter
         BR->>URE: FireAllClients(deltaBuffer)
@@ -183,7 +183,7 @@ sequenceDiagram
 
     URE->>Client: OnClientEvent(deltaBuffer)
     Client->>CH: _applyUpdate(deltaBuffer)
-    CH->>CH: read channelId, entityId, mask
+    CH->>CH: read channelId, entityId, seq, mask
     alt mask == FULL_MASK (keyframe)
         CH->>SB: copy entire state from payload
     else Partial delta
@@ -197,10 +197,10 @@ sequenceDiagram
 ### Wire Format (Channel Delta)
 
 ```luau
-[u8 channelId][u32 entityId][u32 dirtyMask][...dirty field bytes]
+[u8 channelId][u32 entityId][u16 seq][u32 dirtyMask][...dirty field bytes]
 ```
 
-When `dirtyMask == 0xFFFFFFFF` (all bits set), the payload contains the full state buffer. This is used for the first sync and periodic resyncs (controlled by `resyncInterval`).
+When `dirtyMask == 0xFFFFFFFF` (all bits set), the payload contains the full state buffer. When `dirtyMask == 0`, the record is an 11-byte reliable destroy tombstone. `seq` is a wrapping `u16` sequence number checked per entity so older or duplicate unreliable updates are ignored, and deltas arriving before an entity's first keyframe are skipped without allocating state.
 
 ### Resync Mechanism
 
