@@ -28,7 +28,7 @@ Studio and headless CPU benchmarks run separately so CI can refresh CPU numbers 
 
 ## Studio Benchmarks
 
-Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in three clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox `v1.11.0` (`1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox and `1.39x` for Warp).
+Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in three clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox `v1.11.0` (`1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox and `1.50x` for Warp on the published run).
 
 ![Satset Studio Benchmarks](docs/assets/benchmarks-studio.png)
 

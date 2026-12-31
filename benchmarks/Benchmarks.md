@@ -11,7 +11,7 @@ The two Studio suites answer different questions.
 - **Static.** Reuses the same payload for every event and frame. It measures repeated-data compression and stable batch reuse near Roblox's framing floor.
 - **Moving.** Changes payload values by frame and event slot. Vectors move, entity fields change, booleans flip, and strings rotate through changing suffixes. It is the better reference for active game state.
 
-**Headline result.** With public limits lifted, vector precision matched where supported, and opt-in delta modes enabled across rivals, **Moving bandwidth is a dead heat between BlinkBlox `v1.11.0` (`1.00x`) and Satset (`1.01x`)**. Across three-run medians, Satset wins `Vectors` (889.58 vs 891.38), `Booleans` (14.64 vs 14.94), and `Strings` (121.39 vs 121.98), while BlinkBlox wins `Mixed` (41.81 vs 42.26), `Entities` (68.96 vs 69.10), and `SingleValue` (2.81 vs 2.93). On **Static**, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox and `1.39x` for Warp). In the **6-library headless CPU harness** (Apple M3, Luau `0.751 --codegen -O2`), Satset runs at **7.09 ms** total p50 against **15.71 ms** for BlinkBlox (**2.22x faster**), and posts lower Studio GC on 4 to 5 of 6 workloads in every run.
+**Headline result.** With public limits lifted, vector precision matched where supported, and opt-in delta modes enabled across rivals, **Moving bandwidth is a dead heat between BlinkBlox `v1.11.0` (`1.00x`) and Satset (`1.01x`)**. Across three-run medians, Satset wins `Vectors` (889.58 vs 891.38), `Booleans` (14.64 vs 14.94), and `Strings` (121.39 vs 121.98), while BlinkBlox wins `Mixed` (41.81 vs 42.26), `Entities` (68.96 vs 69.10), and `SingleValue` (2.81 vs 2.93). On **Static**, Satset ranks first overall on the published Run 3 (`1.03x` vs `1.06x` for BlinkBlox and `1.50x` for Warp; Warp spans `1.18x` to `1.50x`, median `1.45x`, across the three runs). In the **6-library headless CPU harness** (Apple M3, Luau `0.751 --codegen -O2`), Satset runs at **7.09 ms** total p50 against **15.71 ms** for BlinkBlox (**2.22x faster**), and posts lower Studio GC than BlinkBlox on 4 to 5 of 6 workloads in every run (Moving `5/6`, `4/6`, `4/6`; Static `5/6`, `5/6`, `5/6`).
 
 All 13 networking libraries now report measured buffer sizes (`byteSource = "measured-buffer"`). Only the raw Roblox baseline uses a schema estimate (`~`).
 
@@ -20,12 +20,12 @@ All 13 networking libraries now report measured buffer sizes (`byteSource = "mea
 - **Published run.** `moving-benchmark.json` holds Moving Run 1 (Satset geomean `1.0099x`, median of 3 runs). `static-benchmark.json` holds Static Run 3 (Satset geomean `1.0291x`, median of 3 runs).
 - **Kbps p50 [min-max].** Normalized to a 60 FPS baseline by the runner. Brackets show the minimum and maximum p50 across all three runs.
 - **GC B/packet.** Positive GC movement across the API call and the following frame cycle, divided by sent events. Includes deferred batching work.
-- **Wire B/packet.** Pre-compression bytes submitted by the client transport hook, divided by sent events. A `~` prefix marks a schema estimate (Roblox baseline only).
+- **Wire B/packet.** Pre-compression bytes submitted by the client transport hook, divided by sent events. A `~` prefix marks a schema estimate (Roblox baseline only). Warp's `Wire B/packet` includes its 2-byte Xor header (`encodedBytes`), while Warp's `Bytes/call` uses `rawBytes` (2 bytes lower per send). `NetRayCompile` records post-`Repeat` (pre-Roblox-Zstd) bytes, and `Relay` `SingleValue` records 1 byte for its scalar `u8` send.
 - **Calls/frame and Bytes/call.** Client transport send calls per frame and average pre-compression bytes per send call.
 - **Duration.** Time used to submit the fixed 600-frame workload.
 - **Drain.** Time after submission until outgoing bandwidth returns near baseline.
 - **Min FPS.** Worst recorded one-second frame bucket in `PostSimulation`.
-- **Sent / received.** Server-verified event counts. Every non-skipped run passed first and last payload validation (`ValidationBad = 0`), backed by a separate 5-frame all-payload validation pass (`bad = 0` across all 14 libraries).
+- **Sent / received.** Server-verified event counts. Every non-skipped run passed first and last payload validation (`ValidationBad = 0`), backed by a separate 5-frame all-payload validation pass (`bad = 0` on all complete libraries; Relay validates `idx == 1` only on its two partial cases).
 
 ## Static Summary
 
@@ -353,7 +353,7 @@ Payload: 100 redrawn strings of 8 to 32 characters per event.
 
 > [!NOTE]
 > Relay skips this payload because its arrays cap at 64 elements and the payload holds 100. No schema option raises the cap.
-> Satset encodes moving Strings with transposed byte subtraction, bringing bandwidth to 121.50 Kbps (121.27 to 121.50 across 3 runs) against 121.82 Kbps for BlinkBlox (`ReliableDelta = "Auto"`).
+> Satset encodes moving Strings with transposed byte subtraction, bringing bandwidth on the published Run 1 to 121.50 Kbps (121.27 to 121.50 across 3 runs) against 121.82 Kbps for BlinkBlox (`ReliableDelta = "Auto"`, 121.82 to 122.24 across 3 runs).
 
 ## Method
 
@@ -363,7 +363,7 @@ Payload: 100 redrawn strings of 8 to 32 characters per event.
 - **Variant logic.** `benchmarks/src/shared/PayloadVariants.luau`.
 - **Adapter implementations.** `benchmarks/src/shared/modes`.
 - **Runtime selection.** `benchmarks/src/shared/BenchmarkConfig.luau`.
-- **Validation.** Timed runs validate payload #1 and payload #120,000 with per-axis `<= 1.0` tolerance for quantized/f16 vectors and fail loudly on any mismatch or undeclared shortfall. A separate 5-frame `validateAllPayloads = true` pass checks every single decoded event across all 14 libraries.
+- **Validation.** Timed runs validate payload #1 and payload #120,000 with per-axis `<= 1.0` tolerance for quantized/f16 vectors and fail loudly on any mismatch or undeclared shortfall. A separate 5-frame `validateAllPayloads = true` pass checks every decoded event on all 13 complete libraries (`idx == 1` only on Relay's two partial cases).
 - **Profiler isolation.** Satset's internal per-event `gcinfo()` debug profiler stays off during timed runs (`satsetDebugGc = false`), matching every rival adapter.
 
 ### Library Capabilities, Precision, And Lifted Limits
@@ -381,13 +381,13 @@ Payload: 100 redrawn strings of 8 to 32 characters per event.
 | [Zap][zap] | `v0.6.29` | `Vector3` (`f32`, 12 B; no `f16` type) | None | Fixed arrays, `call: SingleSync` | `measured-buffer` |
 | [Blink][blink] | `v0.18.9` | `vector<f16>` (6 B) | None | Fixed arrays, `Call: SingleSync` | `measured-buffer` |
 | [Jolt][jolt] | `v4.4.1` | `f32` (12 B, schemaless) | None | Vendor patch in `jolt/lib/Utils/Constants.luau`: `MAX_RAW_BUFFER_SIZE = 268435456` (receipt guard only; encoding untouched) | `measured-buffer` |
-| [VirtualNet][virtualnet] | `v0.1.2` (`4e7d72b`) | `t.qvec3_i16(16)` (6 B) | `transpose = true` on 5 multi-byte workloads | Vendor patch in `virtualnet/lib/Wire/Codec.luau`: `MAX_PACKET_SIZE = 268435456` (receipt guard only; encoding untouched) | `measured-buffer` |
+| [VirtualNet][virtualnet] | `v0.1.2` (`4e7d72b`; internal `VERSION = "0.1.0"`) | `t.qvec3_i16(16)` (6 B) | `transpose = true` on 5 multi-byte workloads | Vendor patch in `virtualnet/lib/Wire/Codec.luau`: `MAX_PACKET_SIZE = 268435456` (receipt guard only; encoding untouched) | `measured-buffer` |
 | [Relay][relay] | `v0.3.1` | `s.quantizedVector3(-2048, 2048, 0.25)` | None | API ceiling `capacity = 4096`, `refillPerSecond = 2048` per player; 64-element array cap skips 4 array workloads | `measured-buffer` |
 | Roblox | Built-in `RemoteEvent` | `Vector3` (`f32`, 12 B) | None | Raw engine baseline | `schema-estimate` |
 
 ### Run-day vendor patches
 
-Only two external libraries carry a code patch to clear receive-only size guards that have no public option or setter. Each site carries a `Satset bench patch` comment in the vendored source, and neither touches encoded wire bytes.
+Only two external libraries carry a code patch to clear receive-only size guards that have no public option or setter. Each site carries a `Satset bench patch` comment in the vendored source, and neither touches encoded wire bytes. In addition, `QuickNet/Config.luau` sets `DebugMode = false` so logging does not distort timed runs.
 
 - **VirtualNet.** `benchmarks/src/shared/modes/virtualnet/lib/Wire/Codec.luau` raises `MAX_PACKET_SIZE` from `262144` to `268435456` (checked on receive only).
 - **Jolt.** `benchmarks/src/shared/modes/jolt/lib/Utils/Constants.luau` raises `MAX_RAW_BUFFER_SIZE` from `262144` to `268435456` so the ~434 KB Strings frame reaches decode instead of dropping silently.
@@ -398,7 +398,7 @@ All other libraries lift limits through public schema options or runtime configu
 
 Six of the 14 Studio libraries run in headless Luau without Roblox runtime APIs (`Satset`, `BlinkBlox`, `NetRay-Compile`, `Ion v0.2`, `Blink`, and `Courier`). `benchmarks/cpu/benchmark.py` runs 5 interleaved passes of 30 frames by 200 events under Luau `0.751 --codegen -O2` and verifies 36/36 decode round-trip checks on both Moving and Static variants before timing.
 
-Timings split `fire`, `flush`, and `decode` p50 in milliseconds so the CPU cost of delta compression is visible directly inside `flush` and `decode`. On Moving `Strings`, for example, Satset spends `0.48 ms` in `flush` and `1.52 ms` in `decode` (`2.543 ms` total), and BlinkBlox (`ReliableDelta = "Auto"`) spends `0.60 ms` in `flush` and `2.35 ms` in `decode` (`3.543 ms` total), while non-delta NetRay-C spends `0.06 ms` in `flush` and `1.20 ms` in `decode` (`1.790 ms` total). Delta compression trades extra CPU on strings for roughly 11x smaller `zstd -1` wire bytes (`10.0 B/ev` vs `114.2 B/ev`).
+Timings split `fire`, `flush`, and `decode` p50 in milliseconds so the CPU cost of delta compression is visible directly inside `flush` and `decode`. On Moving `Strings`, for example, Satset spends `0.48 ms` in `flush` and `1.52 ms` in `decode` (`2.543 ms` total), and BlinkBlox (`ReliableDelta = "Auto"`) spends `0.60 ms` in `flush` and `2.35 ms` in `decode` (`3.543 ms` total). NetRay-C (`Compression: Repeat`) finds few cross-frame repeats on Moving `Strings` and spends `0.06 ms` in `flush` and `1.20 ms` in `decode` (`1.790 ms` total, `2,217.02` raw B/ev), whereas on Static `Strings` it compresses to `11.84` raw B/ev (`0.42 ms` in `flush`). Cross-frame delta compression trades extra CPU on Moving `Strings` for roughly 11x smaller `zstd -1` wire bytes (`10.0 B/ev` vs `114.2 B/ev`).
 
 ### Moving Headless CPU (Apple M3, Luau 0.751 `--codegen -O2`)
 
