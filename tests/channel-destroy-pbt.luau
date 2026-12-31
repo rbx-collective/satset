@@ -519,8 +519,11 @@ local function replayOldUnreliable()
 					)
 				end
 			else
-				local diff = bit32.band(s1 - s0, 0xFFFF)
-				assert(diff > 0 and diff < 0x8000, `[seed={SEED}] replay regressed clientSeq[{id}] from {s0} to {s1}`)
+				local diff = bit32.band(s1 - s0, 0xFFFFFFFF)
+				assert(
+					diff > 0 and diff < 0x80000000,
+					`[seed={SEED}] replay regressed clientSeq[{id}] from {s0} to {s1}`
+				)
 			end
 		end
 		if seqBefore[id] ~= nil and b == nil and unrelModel[id] == nil then
@@ -618,7 +621,7 @@ end
 
 local function runBurstUnreliable()
 	counts.bursts += 1
-	local burstCount = 36 + rng(ID_POOL - 36) -- 37..45 entities -> >= 1,110 B keyframes > 900 B MTU
+	local burstCount = 36 + rng(ID_POOL - 36) -- 37..45 entities triggers unreliable section MTU split
 	for id = 1, burstCount do
 		local m = randomModel()
 		local old = unrelHandles[id]
@@ -762,20 +765,20 @@ for step = 1, STEPS do
 	end
 end
 
--- verify u16 wrap-around replay safety deterministically (65534 -> 65535 -> 0 -> 1, replay 65535 dropped)
+-- verify u32 wrap-around replay safety deterministically (0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1, replay 0xFFFFFFFF dropped)
 do
 	local savedDrop = dropUnreliableRate
-	dropUnreliableRate = 0 -- guarantee client sees all 4 packets before replaying stale 65535
+	dropUnreliableRate = 0 -- guarantee client sees all 4 packets before replaying stale 0xFFFFFFFF
 	local wrapId = 46 -- outside ID_POOL so no prior random seq interferes
-	srvReg[2].entitySeq[wrapId] = 65533
+	srvReg[2].seq = 0xFFFFFFFD
 	local m1 = randomModel()
 	m1.hp = 100
 	local wh = unrelSrv:create(wrapId, m1)
-	flushChecked() -- seq 65534
+	flushChecked() -- seq 0xFFFFFFFE
 
 	m1.hp = 111
 	wh:set("hp", 111)
-	flushChecked() -- seq 65535
+	flushChecked() -- seq 0xFFFFFFFF
 	local staleWrapBuf = replayRing[replayHead]
 
 	m1.hp = 222
@@ -791,16 +794,53 @@ do
 	assert(clientUnreliableCb ~= nil, "missing unreliable callback")
 	local beforeWrapSnap = copyBuffer(cliReg[2].clientState[wrapId], stateSize)
 	assert(cliReg[2].clientSeq[wrapId] == 1, `[seed={SEED}] wrap setup did not reach seq 1`)
-	clientUnreliableCb(staleWrapBuf) -- replay seq 65535 must drop across wrap
+	clientUnreliableCb(staleWrapBuf) -- replay seq 0xFFFFFFFF must drop across wrap
 	assert(
 		cliReg[2].clientState[wrapId] ~= nil
 			and cliReg[2].clientSeq[wrapId] == 1
 			and buffersMatch(beforeWrapSnap, cliReg[2].clientState[wrapId], stateSize),
-		`[seed={SEED}] stale seq 65535 overwrote wrapped state`
+		`[seed={SEED}] stale seq 0xFFFFFFFF overwrote wrapped state`
 	)
 
 	-- destroy wrapId cleanly before final invariant check
 	wh:destroy()
+	flushChecked()
+	drainReliable()
+end
+
+-- Verify mid-frame syncPlayer + pending reliable sub-delta converges and duplicate replay is dropped.
+do
+	local midId = 47
+	local m1 = randomModel()
+	m1.hp = 50
+	local rh = relSrv:create(midId, m1)
+	flushChecked()
+	drainReliable()
+	m1.hp = 120
+	rh:set("hp", 120)
+	-- snapshot lateClient while rh has dirty reliable hp=120 not yet flushed
+	local beforeLate = lateReliableCb
+	assert(beforeLate ~= nil, "missing lateClient reliable callback")
+	server.Channel.syncPlayer(latePlayer)
+	flushChecked()
+	local deltaBuf = reliableQueue[#reliableQueue]
+	drainReliable()
+	assert(lateReg[1].clientState[midId] ~= nil, "lateClient missed mid-frame hydrated entity")
+	local hpOffset = srvReg[1].compiled.fieldsByName.hp.offset
+	assert(
+		buffer.readu8(lateReg[1].clientState[midId], hpOffset) == 120,
+		`[seed={SEED}] mid-frame syncPlayer + sub-delta did not converge to 120 (got {buffer.readu8(
+			lateReg[1].clientState[midId],
+			hpOffset
+		)})`
+	)
+	local snapAfterDelta = copyBuffer(lateReg[1].clientState[midId], stateSize)
+	beforeLate(deltaBuf) -- replaying the reliable sub-delta must be ignored, not double-added
+	assert(
+		buffersMatch(snapAfterDelta, lateReg[1].clientState[midId], stateSize),
+		`[seed={SEED}] replayed reliable sub-delta double-applied!`
+	)
+	rh:destroy()
 	flushChecked()
 	drainReliable()
 end

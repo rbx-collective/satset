@@ -279,6 +279,30 @@ local delta = deltaBatches[1]
 table.insert(captures, { key = "channel/keyframe-101", hex = hex(keyframe) })
 table.insert(captures, { key = "channel/delta-101", hex = hex(delta) })
 
+-- 8. Reliable channel with sub-delta, multi-entity delta-varint IDs, partial bitmap, and 8-row transposition.
+local RelGolden = Channel.defineChannel({
+	name = "GoldenRelSection",
+	schema = {
+		a = Types.u8,
+		b = Types.u16,
+	},
+	unreliable = false,
+	resyncInterval = math.huge,
+})
+local relEnts = {}
+for i = 1, 8 do
+	relEnts[i] = RelGolden:create(100 + i * 3, { a = i, b = i * 100 })
+end
+local relKfBatches = Channel._flush()
+table.insert(captures, { key = "channel/rel-transposed-keyframe-8", hex = hex(relKfBatches[1]) })
+for i = 1, 8 do
+	relEnts[i]:set("b", i * 100 + 258)
+end
+relEnts[1]:set("a", 50)
+relEnts[4]:set("a", 60)
+local relDeltaBatches = Channel._flush()
+table.insert(captures, { key = "channel/rel-subdelta-partial-8", hex = hex(relDeltaBatches[1]) })
+
 -- Luau dictionary iteration order is not stable across runs; keys carry the
 -- identity, so a sorted list is the stable form for both compare and update.
 table.sort(captures, function(a, b)

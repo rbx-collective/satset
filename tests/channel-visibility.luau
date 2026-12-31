@@ -343,7 +343,8 @@ do
 		#rig.targeted == 1
 			and rig.targeted[1].reliable == true
 			and rig.targeted[1].player == alice.player
-			and buffer.readu16(rig.targeted[1].payload, 5) > 3,
+			and buffer.readu8(rig.targeted[1].payload, 0) == 0xFF
+			and buffer.readu32(rig.targeted[1].payload, 3) > 3,
 		"re-entering alice did not receive reliable advancing seq keyframe"
 	)
 
@@ -516,21 +517,22 @@ do
 	local aCh = trackChannel(alice.side, "ScopedMtu", schema, true)
 	local bCh = trackChannel(bob.side, "ScopedMtu", schema, true)
 
+	-- 200 entities x 4B f32 deltas (~1,011B compact) force 2 unreliable chunks <= 900B per player
 	local ents = {}
-	for i = 1, 100 do
-		ents[i] = sCh:create(i, { hp = i, x = i * 1.0 })
+	for i = 1, 200 do
+		ents[i] = sCh:create(i, { hp = i % 256, x = i * 1.0 })
 	end
 	rig.server.flush() -- entering keyframes ride reliable lane
 	assert(#rig.targeted == 2, "expected 1 reliable keyframe batch per entering player")
 	for _, s in rig.targeted do
 		assert(s.reliable == true, "entering keyframes did not ride reliable lane")
 	end
-	for i = 1, 100 do
-		assert(aCh.state[i].hp == i and bCh.state[i].hp == i, `initial scoped MTU entity {i} mismatch`)
+	for i = 1, 200 do
+		assert(aCh.state[i].hp == i % 256 and bCh.state[i].hp == i % 256, `initial scoped MTU entity {i} mismatch`)
 	end
 
 	clearLogs(rig)
-	for i = 1, 100 do
+	for i = 1, 200 do
 		ents[i]:set("x", i * 2.0)
 	end
 	rig.server.flush()
@@ -546,7 +548,7 @@ do
 		end
 	end
 	assert(aliceChunks == 2 and bobChunks == 2, `expected 2 chunks per player, got {aliceChunks}/{bobChunks}`)
-	for i = 1, 100 do
+	for i = 1, 200 do
 		assert(aCh.state[i].x == i * 2.0 and bCh.state[i].x == i * 2.0, `scoped MTU delta entity {i} mismatch`)
 	end
 end
@@ -701,7 +703,7 @@ do
 	assert(server.Group._getVersion(g) == nil, "destroyed group returned version")
 end
 
--- 9. Same-frame pendingScopedDestroys wrap never wipes entitySeq before tombstone flushes
+-- 9. Channel-wide u32 seq stays monotonic across same-frame pendingScopedDestroys churn
 do
 	local rig = createRig()
 	local alice = rig.addClient("alice")
@@ -714,11 +716,11 @@ do
 	trackChannel(alice.side, "ScopedTombWrap", { hp = rig.server.Types.u8 }, true)
 
 	local e5000 = sCh:create(5000, { hp = 1 }, alice.player)
-	rig.server.flush() -- seq 1
+	rig.server.flush()
 	e5000:destroy()
-	rig.server.flush() -- seq 2, ring slot 1 = 5000
+	rig.server.flush()
 	e5000 = sCh:create(5000, { hp = 2 }, alice.player)
-	rig.server.flush() -- seq 3
+	rig.server.flush()
 
 	local fillers = {}
 	for id = 10000, 11022 do
@@ -728,13 +730,14 @@ do
 	for id = 10000, 11022 do
 		fillers[id]:destroy()
 	end
-	rig.server.flush() -- fills ring slots 2..1024
+	rig.server.flush()
 
 	local wraps = {}
 	for id = 1, 16 do
 		wraps[id] = sCh:create(id, { hp = 1 }, alice.player)
 	end
-	rig.server.flush() -- all seq 1
+	rig.server.flush()
+	local prevSeq = rig.server.Channel._getRegistry()[1].seq
 
 	clearLogs(rig)
 	e5000:destroy()
@@ -748,18 +751,36 @@ do
 		local payload = s.payload
 		local offset = 0
 		while offset < buffer.len(payload) do
-			local id = buffer.readu32(payload, offset + 1)
-			local seq = buffer.readu16(payload, offset + 5)
-			local mask = buffer.readu32(payload, offset + 7)
-			if mask == 0 then
-				seenSeq[id] = seq
+			assert(buffer.readu8(payload, offset) == 0xFF, "expected section tag")
+			local flags = buffer.readu8(payload, offset + 2)
+			local seq = buffer.readu32(payload, offset + 3)
+			local count = buffer.readu16(payload, offset + 7)
+			offset += 9
+			local prevId = 0
+			for r = 1, count do
+				local d = 0
+				local sh = 0
+				while true do
+					local by = buffer.readu8(payload, offset)
+					offset += 1
+					d = bit32.bor(d, bit32.lshift(bit32.band(by, 0x7F), sh))
+					if by < 0x80 then
+						break
+					end
+					sh += 7
+				end
+				prevId = if r == 1 then d else prevId + d
+				if bit32.band(flags, 0x03) == 0 then
+					seenSeq[prevId] = seq
+				end
 			end
-			offset += 11
 		end
 	end
-	assert(seenSeq[5000] == 4, `pendingScopedDestroys wrap wiped entitySeq[5000]: got {tostring(seenSeq[5000])}`)
+	local expSeq = rig.server.Channel._getRegistry()[1].seq
+	assert(expSeq > prevSeq, `channel seq did not advance: {expSeq} <= {prevSeq}`)
+	assert(seenSeq[5000] == expSeq, `pendingScopedDestroys wrap seq mismatch for 5000: got {tostring(seenSeq[5000])}`)
 	for id = 1, 16 do
-		assert(seenSeq[id] == 2, `wrap tombstone seq mismatch for id={id}: got {tostring(seenSeq[id])}`)
+		assert(seenSeq[id] == expSeq, `wrap tombstone seq mismatch for id={id}: got {tostring(seenSeq[id])}`)
 	end
 end
 
@@ -844,7 +865,7 @@ do
 	eScopedOnly:destroy()
 	rig.server.flush()
 
-	-- Major #4: entitySeq stays bounded when all viewers disconnect before entity:destroy()
+	-- Major #4: server sequence state stays O(1) (single u32 def.seq) and entities/pendingScopedDestroys clear on disconnect + destroy
 	local eList = {}
 	for i = 100, 1299 do
 		eList[i] = sCh:create(i, { hp = 1 }, bob.player)
@@ -855,11 +876,11 @@ do
 		eList[i]:destroy()
 	end
 	rig.server.flush()
-	local seqCount = 0
-	for _ in rig.server.Channel._getRegistry()[1].entitySeq do
-		seqCount += 1
-	end
-	assert(seqCount <= 1024, `entitySeq leaked past tombstone ring cap: {seqCount}`)
+	local chDef4 = rig.server.Channel._getRegistry()[1]
+	assert(
+		type(chDef4.seq) == "number" and chDef4.pendingScopedDestroyCount == 0 and next(chDef4.entities) == nil,
+		"server state leaked after viewer disconnect + destroy"
+	)
 
 	-- Major #5: throwing emit for one player does not strand sibling players
 	local pSvc = makePlayersService()
@@ -889,12 +910,13 @@ do
 	srv5.flush()
 	assert(gotB == 1, `throwing emit for pA stranded pB: gotB={gotB}`)
 
-	-- Major #6: re-entrant flush inside emitUnreliableToClient does not duplicate or corrupt records
+	-- Major #6: re-entrant flush inside emitUnreliableToClient does not duplicate or corrupt records across MTU splits
 	local pSvc6 = makePlayersService()
 	local cRef6 = { now = 100 }
 	local srv6 = makeSide(true, pSvc6, cRef6)
 	local p6 = makePlayer(pSvc6, "p6")
 	local reentered = false
+	local unrelChunks6 = 0
 	local seenSeq6: { number } = {}
 	srv6.Channel.mount({
 		sendChannel = function() end,
@@ -902,18 +924,51 @@ do
 			return { Disconnect = function() end }
 		end,
 		sendChannelToClient = function(rel, _player, payload)
-			if not rel and not reentered then
-				reentered = true
-				srv6.flush()
+			if not rel then
+				unrelChunks6 += 1
+				if not reentered then
+					reentered = true
+					srv6.flush()
+				end
 			end
 			local o = 0
 			while o < buffer.len(payload) do
-				local id = buffer.readu32(payload, o + 1)
-				local seq = buffer.readu16(payload, o + 5)
-				if id == 1 then
-					table.insert(seenSeq6, seq)
+				assert(buffer.readu8(payload, o) == 0xFF, "expected section tag")
+				local flags = buffer.readu8(payload, o + 2)
+				local seq = buffer.readu32(payload, o + 3)
+				local count = buffer.readu16(payload, o + 7)
+				o += 9
+				local prevId = 0
+				for r = 1, count do
+					local d = 0
+					local sh = 0
+					while true do
+						local by = buffer.readu8(payload, o)
+						o += 1
+						d = bit32.bor(d, bit32.lshift(bit32.band(by, 0x7F), sh))
+						if by < 0x80 then
+							break
+						end
+						sh += 7
+					end
+					prevId = if r == 1 then d else prevId + d
+					if prevId == 1 then
+						table.insert(seenSeq6, seq)
+					end
 				end
-				o += 12
+				local kind = bit32.band(flags, 0x03)
+				if kind == 1 then
+					o += count * 13
+				elseif kind == 2 then
+					local presentMask = buffer.readu8(payload, o)
+					o += 2
+					if bit32.band(presentMask, 1) ~= 0 then
+						o += count
+					end
+					if bit32.band(presentMask, 2) ~= 0 then
+						o += count * 12
+					end
+				end
 			end
 		end,
 	})
@@ -921,20 +976,26 @@ do
 	g6:add(p6)
 	local ch6 = srv6.Channel.defineChannel({
 		name = "Ch6",
-		schema = { hp = srv6.Types.u8 },
+		schema = { hp = srv6.Types.u8, pad = srv6.Types.Vector3 },
 		unreliable = true,
 		resyncInterval = math.huge,
 	})
 	local e6 = {}
-	for i = 1, 76 do
-		e6[i] = ch6:create(i, { hp = 1 }, g6)
+	for i = 1, 80 do
+		e6[i] = ch6:create(i, { hp = 1, pad = roblox.Vector3.zero }, g6)
 	end
 	srv6.flush()
 	table.clear(seenSeq6)
-	for i = 1, 76 do
+	unrelChunks6 = 0
+	for i = 1, 80 do
 		e6[i]:set("hp", 2)
+		e6[i]:set("pad", roblox.Vector3.new(i, 0, 0))
 	end
 	srv6.flush()
+	assert(
+		reentered and unrelChunks6 >= 2,
+		`expected MTU split + re-entry, reentered={reentered} chunks={unrelChunks6}`
+	)
 	assert(#seenSeq6 == 1 and seenSeq6[1] == 2, `re-entrant flush duplicated/corrupted seq: {#seenSeq6}`)
 
 	-- Ripples #1: rejected onChannelReady(Player{Parent=Folder}) must not poison hydratedPlayers
@@ -981,7 +1042,12 @@ do
 			return { Disconnect = function() end }
 		end,
 		sendChannelToClient = function(_rel, player, payload)
-			if player == mockBob and buffer.len(payload) == 11 and buffer.readu32(payload, 7) == 0 then
+			if
+				player == mockBob
+				and buffer.len(payload) == 10
+				and buffer.readu8(payload, 0) == 0xFF
+				and bit32.band(buffer.readu8(payload, 2), 0x03) == 0
+			then
 				tombToBob += 1
 			end
 		end,
@@ -1212,11 +1278,75 @@ do
 	assert(aChM2.state[1] ~= nil and aChM2.state[1].hp == 10, "reliable scoped keyframe not drained on broadcast throw")
 	-- calling Channel._flush() must not eat anything targeted
 	srvM2.Channel._flush()
-	-- frame 2: s1 delta + 71 staying deltas trigger >900B unreliable MTU split
+	-- frame 2: s1 delta + 71 staying Vector3 deltas trigger >900B unreliable MTU split
+	local unrelM2Chunks = 0
 	s1M2:set("hp", 20)
 	for i = 100, 170 do
 		stayingM2[i]:set("hp", 2)
+		stayingM2[i]:set("pad", roblox.Vector3.new(i, 1, 2))
 	end
+	local pSvcM2b = makePlayersService()
+	local cRefM2b = { now = 100 }
+	local srvM2b = makeSide(true, pSvcM2b, cRefM2b)
+	local cliM2b = makeSide(false, pSvcM2b, cRefM2b)
+	local aliceM2b = makePlayer(pSvcM2b, "aliceM2b")
+	local orderLog: { boolean } = {}
+	local throwM2b = false
+	srvM2b.Channel.mount({
+		sendChannel = function(_rel, _payload)
+			if throwM2b then
+				throwM2b = false
+				error("simulated frame1 broadcast throw")
+			end
+		end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+		sendChannelToClient = function(rel, player, payload)
+			if player == aliceM2b then
+				table.insert(orderLog, rel)
+				if not rel then
+					unrelM2Chunks += 1
+				end
+				cliM2b.Channel._applyUpdate(payload)
+			end
+		end,
+	})
+	cliM2b.Channel.mount({
+		sendChannel = function() end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	local chM2b = srvM2b.Channel.defineChannel({
+		name = "Maj2OrderB",
+		schema = schemaM2,
+		unreliable = true,
+		resyncInterval = math.huge,
+	})
+	local aChM2b = trackChannel(cliM2b, "Maj2OrderB", schemaM2, true)
+	local stayingM2b = {}
+	for i = 100, 170 do
+		stayingM2b[i] = chM2b:create(i, { hp = 1, pad = zeroVec }, aliceM2b)
+	end
+	local gM2b = chM2b:create(999, { hp = 1, pad = zeroVec })
+	srvM2b.flush()
+	table.clear(orderLog)
+	unrelM2Chunks = 0
+	throwM2b = true
+	local s1M2b = chM2b:create(1, { hp = 10, pad = zeroVec }, aliceM2b)
+	for i = 100, 170 do
+		stayingM2b[i]:set("pad", roblox.Vector3.new(i, 1, 2))
+	end
+	gM2b:set("hp", 2)
+	local okM2b = pcall(srvM2b.flush)
+	assert(not okM2b, "expected frame 1 broadcast throw with scoped MTU split")
+	assert(unrelM2Chunks >= 2, `expected >= 2 unreliable scoped chunks, got {unrelM2Chunks}`)
+	assert(orderLog[1] == true, "reliable scoped keyframe must arrive strictly before unreliable MTU chunks")
+	assert(aChM2b.state[1] ~= nil and aChM2b.state[1].hp == 10, "scoped keyframe missing after broadcast throw")
+	s1M2b:set("hp", 20)
+	srvM2b.flush()
+	assert(aChM2b.state[1].hp == 20, "aliceM2b desynced after scoped MTU split")
 	srvM2.flush()
 	assert(aChM2.state[1] ~= nil and aChM2.state[1].hp == 20, "alice permanently desynced after broadcast throw")
 
@@ -1241,6 +1371,234 @@ do
 	rigM3.server.flush()
 	assert(defM3.pendingScopedDestroyCount == 0, "mounted flush did not clear pendingScopedDestroyCount")
 	assert(aChM3.state[1] == nil, "alice permanently retained destroyed scoped entity after Channel._flush()")
+
+	-- Blocker 1 regression: Channel._flush() must not wipe dirtyMask, forceReliableKeyframe, or lastResync on scoped entities
+	local rigB1 = createRig()
+	local aliceB1 = rigB1.addClient("alice")
+	local relSchemaB1 = { hp = rigB1.server.Types.u8, shield = rigB1.server.Types.u8 }
+	local sRelB1 = rigB1.server.Channel.defineChannel({
+		name = "Blocker1Rel",
+		schema = relSchemaB1,
+		unreliable = false,
+		resyncInterval = math.huge,
+	})
+	local aRelB1 = trackChannel(aliceB1.side, "Blocker1Rel", relSchemaB1, false)
+	local eB1 = sRelB1:create(1, { hp = 100, shield = 50 }, aliceB1.player)
+	rigB1.server.flush()
+	eB1:set("hp", 80)
+	rigB1.server.Channel._flush()
+	rigB1.server.flush()
+	assert(aRelB1.state[1].hp == 80, `Channel._flush() wiped scoped dirtyMask: hp={aRelB1.state[1].hp}`)
+	eB1:set("shield", 60)
+	rigB1.server.flush()
+	eB1:set("hp", 85)
+	rigB1.server.flush()
+	assert(aRelB1.state[1].hp == 85, `scoped prevSentBuffer diverged after Channel._flush(): hp={aRelB1.state[1].hp}`)
+
+	local sUnrelB1 = rigB1.server.Channel.defineChannel({
+		name = "Blocker1Unrel",
+		schema = { hp = rigB1.server.Types.u8 },
+		unreliable = true,
+		resyncInterval = 5,
+	})
+	local aUnrelB1 = trackChannel(aliceB1.side, "Blocker1Unrel", { hp = rigB1.server.Types.u8 }, true)
+	local eUB1 = sUnrelB1:create(1, { hp = 10 }, aliceB1.player)
+	rigB1.server.flush()
+	eUB1:destroy()
+	local eUB1b = sUnrelB1:create(1, { hp = 77 }, aliceB1.player)
+	assert(eUB1b ~= nil, "failed to recreate scoped unreliable entity")
+	rigB1.clockRef.now += 10
+	local lastResyncBefore = rigB1.server.Channel._getRegistry()[2].lastResync
+	rigB1.server.Channel._flush()
+	assert(
+		rigB1.server.Channel._getRegistry()[2].lastResync == lastResyncBefore,
+		"Channel._flush() consumed resync interval for scoped channel"
+	)
+	rigB1.server.flush()
+	assert(
+		aUnrelB1.state[1] ~= nil and aUnrelB1.state[1].hp == 77,
+		"Channel._flush() wiped forceReliableKeyframe on recreated scoped entity"
+	)
+
+	-- Blocker 2 regression: broadcast unreliable throw leaves reliable channel exact and dirtyList unstranded
+	local pSvcB2 = makePlayersService()
+	local cRefB2 = { now = 100 }
+	local srvB2 = makeSide(true, pSvcB2, cRefB2)
+	local cliB2 = makeSide(false, pSvcB2, cRefB2)
+	local throwUnrelOnce = false
+	local throwRelOnce = false
+	srvB2.Channel.mount({
+		sendChannel = function(rel, payload)
+			if rel and throwRelOnce then
+				throwRelOnce = false
+				error("simulated rel throw")
+			end
+			if not rel and throwUnrelOnce then
+				throwUnrelOnce = false
+				error("simulated unrel chunk1 throw")
+			end
+			cliB2.Channel._applyUpdate(payload)
+		end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	cliB2.Channel.mount({
+		sendChannel = function() end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	local relB2 = srvB2.Channel.defineChannel({
+		name = "B2Rel",
+		schema = { hp = srvB2.Types.u8 },
+		unreliable = false,
+		resyncInterval = math.huge,
+	})
+	local unrelB2 = srvB2.Channel.defineChannel({
+		name = "B2Unrel",
+		schema = { hp = srvB2.Types.u8, pad = srvB2.Types.Vector3 },
+		unreliable = true,
+		resyncInterval = math.huge,
+	})
+	local cRelB2 = trackChannel(cliB2, "B2Rel", { hp = srvB2.Types.u8 }, false)
+	local cUnrelB2 = trackChannel(cliB2, "B2Unrel", { hp = srvB2.Types.u8, pad = srvB2.Types.Vector3 }, true)
+	local r1B2 = relB2:create(1, { hp = 100 })
+	local rDeadB2 = relB2:create(2, { hp = 50 })
+	local uEntsB2 = {}
+	for i = 1, 120 do
+		uEntsB2[i] = unrelB2:create(i, { hp = 1, pad = roblox.Vector3.zero })
+	end
+	srvB2.flush()
+	r1B2:set("hp", 80)
+	for i = 1, 120 do
+		uEntsB2[i]:set("hp", 2)
+		uEntsB2[i]:set("pad", roblox.Vector3.new(i, 2, 3))
+	end
+	throwUnrelOnce = true
+	assert(not pcall(srvB2.flush), "expected unreliable throw")
+	r1B2:set("hp", 85)
+	uEntsB2[1]:set("hp", 99)
+	srvB2.flush()
+	assert(cRelB2.state[1].hp == 85, `reliable channel corrupted on unreliable throw: got {cRelB2.state[1].hp}`)
+	assert(cUnrelB2.state[1].hp == 99, `dirtyList stranded on unreliable throw: got {cUnrelB2.state[1].hp}`)
+
+	-- Broadcast emitReliable throw recovers entity with full keyframe and restores pending destroy tombstone
+	r1B2:set("hp", 40)
+	rDeadB2:destroy()
+	throwRelOnce = true
+	assert(not pcall(srvB2.flush), "expected reliable throw")
+	r1B2:set("hp", 41)
+	srvB2.flush()
+	assert(
+		cRelB2.state[1].hp == 41,
+		`reliable channel failed to recover after emitReliable throw: got {cRelB2.state[1].hp}`
+	)
+	assert(cRelB2.state[2] == nil, "global destroy tombstone lost after emitReliable throw")
+
+	-- Blocker 5 regression: global->scoped transition when #known == 0 uses higher seq for targeted keyframe
+	local pSvcB5 = makePlayersService()
+	local cRefB5 = { now = 100 }
+	local srvB5 = makeSide(true, pSvcB5, cRefB5)
+	local cliB5 = makeSide(false, pSvcB5, cRefB5)
+	local mockAliceB5 = { name = "mockAliceB5" }
+	srvB5.Channel.mount({
+		sendChannel = function(_rel, payload)
+			cliB5.Channel._applyUpdate(payload)
+		end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+		sendChannelToClient = function(_rel, player, payload)
+			if player == mockAliceB5 then
+				cliB5.Channel._applyUpdate(payload)
+			end
+		end,
+	})
+	cliB5.Channel.mount({
+		sendChannel = function() end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	local chB5 = srvB5.Channel.defineChannel({
+		name = "B5GlobalToScoped",
+		schema = { hp = srvB5.Types.u8 },
+		unreliable = true,
+		resyncInterval = math.huge,
+	})
+	local cChB5 = trackChannel(cliB5, "B5GlobalToScoped", { hp = srvB5.Types.u8 }, true)
+	local eB5 = chB5:create(1, { hp = 50 })
+	srvB5.flush()
+	assert(cChB5.state[1] ~= nil and cChB5.state[1].hp == 50, "initial global keyframe missing")
+	eB5:setAudience(mockAliceB5)
+	srvB5.flush()
+	assert(cChB5.state[1] ~= nil and cChB5.state[1].hp == 50, "global->scoped keyframe dropped by equal tombstone seq")
+	eB5:set("hp", 75)
+	srvB5.flush()
+	assert(cChB5.state[1] ~= nil and cChB5.state[1].hp == 75, "subsequent scoped delta dropped after global->scoped")
+
+	-- Rollback regression (13f3047e MAJOR 1): emitReliable throw during #known==0 global->scoped retries broadcast destroy next flush.
+	local pSvcRb = makePlayersService()
+	local cRefRb = { now = 100 }
+	local srvRb = makeSide(true, pSvcRb, cRefRb)
+	local cliAliceRb = makeSide(false, pSvcRb, cRefRb)
+	local cliBobRb = makeSide(false, pSvcRb, cRefRb)
+	local mockAliceRb = { name = "mockAliceRb" }
+	local throwRelRb = false
+	srvRb.Channel.mount({
+		sendChannel = function(rel, payload)
+			if rel and throwRelRb then
+				throwRelRb = false
+				error("simulated global->scoped rel throw")
+			end
+			cliAliceRb.Channel._applyUpdate(payload)
+			cliBobRb.Channel._applyUpdate(payload)
+		end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+		sendChannelToClient = function(_rel, player, payload)
+			if player == mockAliceRb then
+				cliAliceRb.Channel._applyUpdate(payload)
+			end
+		end,
+	})
+	cliAliceRb.Channel.mount({
+		sendChannel = function() end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	cliBobRb.Channel.mount({
+		sendChannel = function() end,
+		onChannel = function()
+			return { Disconnect = function() end }
+		end,
+	})
+	local chRb = srvRb.Channel.defineChannel({
+		name = "RbGlobalToScoped",
+		schema = { hp = srvRb.Types.u8 },
+		unreliable = true,
+		resyncInterval = math.huge,
+	})
+	local aChRb = trackChannel(cliAliceRb, "RbGlobalToScoped", { hp = srvRb.Types.u8 }, true)
+	local bChRb = trackChannel(cliBobRb, "RbGlobalToScoped", { hp = srvRb.Types.u8 }, true)
+	local eRb = chRb:create(1, { hp = 50 })
+	srvRb.flush()
+	assert(aChRb.state[1].hp == 50 and bChRb.state[1].hp == 50, "initial global state missing on alice/bob")
+	eRb:setAudience(mockAliceRb)
+	throwRelRb = true
+	assert(not pcall(srvRb.flush), "expected global->scoped emitReliable throw")
+	srvRb.flush()
+	assert(bChRb.state[1] == nil, "bob retained global entity after emitReliable throw rollback")
+	assert(aChRb.state[1] ~= nil and aChRb.state[1].hp == 50, "alice lost scoped entity after rollback retry")
+	eRb:set("hp", 75)
+	srvRb.flush()
+	assert(aChRb.state[1].hp == 75 and bChRb.state[1] == nil, "scoped update diverged after rollback retry")
+	eRb:destroy()
+	srvRb.flush()
+	assert(aChRb.state[1] == nil and bChRb.state[1] == nil, "destroy leaked after rollback retry")
 end
 
 print("channel visibility tests passed")
