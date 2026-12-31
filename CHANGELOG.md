@@ -4,6 +4,24 @@ All notable changes to Satset will be documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned per [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0-rc.2] - 2027-01-01
+
+Pre-release adding reliable byte-subtraction delta, structured text transpose, fused hot paths, and refreshed fair benchmark reports before Channel benchmarks (#59). Decoders stay compatible with `0.7.0` XOR payloads.
+
+### Added
+
+- **Reliable byte-subtraction delta and text transpose.** Added wrapping byte-subtraction delta (`RELIABLE_SUB_FLAG = 0x1000`), gated transpose for structured text runs, and cross-shape guards in `Batcher` (#66).
+- **Built-in array spans and unrolled fixed codecs.** Added `readSpan`, `writeSpan`, and `_decodeSafe` on the 7 bounds-checked built-in `Types.array` codecs, plus unrolled 4- to 6-field fixed encoders and decoders in `SchemaCompiler` (#66).
+
+### Changed
+
+- **Fused 4x4 delta and transpose passes.** Merged delta and 4x4 matrix transpose into single encode and decode passes in `Batcher` (#66).
+- **Fair benchmark harness and reports.** Refreshed rivals with lifted limits, matched vector precision, opt-in delta modes, `satsetDebugGc = false`, and measured-buffer wire counters across all 13 libraries. Published 3-run Moving and Static Studio captures and upgraded the 6-library headless CPU CI with split fire, flush, and decode timings plus title-case chart headers (#67, closes #62).
+
+### Fixed
+
+- **Truncated `string16` array header guard.** Rejected `Types.array(Types.string16)` buffers with fewer than 2 remaining bytes before reading the element count (#66).
+
 ## [0.8.0-rc.1] - 2026-12-31
 
 Pre-release for the 0.8.0 Channel state replication pass while Channel benchmarks (#59) run. Packet wire bytes and hot paths match 0.7.0.
