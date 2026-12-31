@@ -3,7 +3,7 @@ return {
 	{ key = "channel/delta-101", hex = "01 65 00 00 00 02 00 01 00 00 00 55" },
 	{ key = "channel/keyframe-101", hex = "01 65 00 00 00 01 00 ff ff ff ff 64" },
 	{ key = "deltaFrame1/fani", hex = "01 40 01 d2 04" },
-	{ key = "deltaFrame2/fani", hex = "01 c0 00 00 00" },
+	{ key = "deltaFrame2/fani", hex = "01 d0 00 00 00" },
 	{ key = "exceptReliable/gita", hex = "01 40 01 09 00" },
 	{ key = "exceptReliable/indra", hex = "01 40 01 09 00" },
 	{ key = "reliable/alice", hex = "01 40 01 05 03" },

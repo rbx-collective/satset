@@ -4,10 +4,10 @@
 --//
 --// Scenario 1 runs a same-packet run wide enough to carry a transpose shape
 --// with half of the columns frame-constant, so frame 2 must ship as
---// DELTA + TRANSPOSED and decode back identical. Scenario 2 makes every field
---// frame-moving so the zero ratio collapses and the transpose gate must hold
---// off. Scenario 3 mixes two packet ids in one flush: two runs exist, so no
---// uniform-width shape is legal and the delta still roundtrips.
+--// DELTA + SUB + TRANSPOSED and decode back identical. Scenario 2 makes every
+--// field frame-moving so general payloads still transpose with SUB and decode
+--// back identical. Scenario 3 mixes two packet ids in one flush: two runs
+--// exist, so no uniform-width shape is legal and the delta still roundtrips.
 
 local origRequire = require
 local env = getfenv(0) :: any
@@ -136,7 +136,8 @@ local captures: { Capture } = {}
 local RELIABLE_DELTA_FLAG = 0x8000
 local RELIABLE_TRACKED_FLAG = 0x4000
 local RELIABLE_TRANSPOSED_FLAG = 0x2000
-local RELIABLE_COUNT_MASK = 0x1FFF
+local RELIABLE_SUB_FLAG = 0x1000
+local RELIABLE_COUNT_MASK = 0x0FFF
 local RELIABLE_LONG_RUN_MARKER = 0
 
 local function recordSend(player: Player, payload: buffer)
@@ -155,7 +156,7 @@ local function recordSend(player: Player, payload: buffer)
 
 	table.insert(captures, {
 		playerName = if player ~= nil then player.name else "broadcast",
-		flags = bit32.band(head, 0xE000),
+		flags = bit32.band(head, 0xF000),
 		count = bit32.band(head, RELIABLE_COUNT_MASK),
 		packetId = packetId,
 		runCount = runCount,
@@ -275,6 +276,7 @@ local function statsSnapshot()
 		encoded = s.deltaEncoded,
 		raw = s.deltaRawChosen,
 		xor = s.deltaXorChosen,
+		sub = s.deltaSubChosen,
 		skipped = s.deltaSkipped,
 		transposed = s.deltaTransposed,
 		transposedBytes = s.deltaTransposedBytes,
@@ -311,11 +313,14 @@ do
 		EntityFrame:fireClient(p1, frame2[index])
 	end
 
-	-- Frame 2 gains a delta entry; the four frame-constant columns put zero
-	-- bytes well above the 25% transpose floor, so TRANSPOSED must ride along.
+	-- Frame 2 gains a delta entry; general payloads use byte subtraction and transpose
+	-- uniform-width runs whenever bytes change.
 	local second = flush()
 	local cap2 = captures[second]
-	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG, RELIABLE_TRANSPOSED_FLAG)
+	local expectedFlags = bit32.bor(
+		RELIABLE_TRACKED_FLAG,
+		bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, RELIABLE_TRANSPOSED_FLAG))
+	)
 	assert(cap2.flags == expectedFlags, `frame 2 flags {string.format("%04x", cap2.flags)}`)
 	assert(cap2.count == 1, `frame 2 item count {cap2.count}`)
 
@@ -331,40 +336,42 @@ do
 		end
 	end
 
-	-- The delta batch ships the transposed xor, so constant columns are zero
-	-- and the moving columns hold the per-byte xor between frames 1 and 2.
+	-- The delta batch ships transposed byte subtraction, so constant columns are zero
+	-- and the moving columns hold (cur - prev) % 256 between frames 1 and 2.
 	for index = 1, EVENTS do
 		assert(
 			buffer.readu8(cap2.bytes, 5 + (index - 1)) == 0,
-			`transposed animation column should xor to zero at {index}`
+			`transposed animation column should sub to zero at {index}`
 		)
 		assert(
 			buffer.readu8(cap2.bytes, 5 + EVENTS + (index - 1)) == 0,
-			`transposed id column should xor to zero at {index}`
+			`transposed id column should sub to zero at {index}`
 		)
 		assert(
 			buffer.readu8(cap2.bytes, 5 + 2 * EVENTS + (index - 1))
-				== bit32.bxor(frame2[index].orientation, frame1[index].orientation),
+				== bit32.band(frame2[index].orientation - frame1[index].orientation, 0xFF),
 			`transposed orientation column mismatch at {index}`
 		)
 		assert(
-			buffer.readu8(cap2.bytes, 5 + 3 * EVENTS + (index - 1)) == bit32.bxor(frame2[index].x, frame1[index].x),
+			buffer.readu8(cap2.bytes, 5 + 3 * EVENTS + (index - 1))
+				== bit32.band(frame2[index].x - frame1[index].x, 0xFF),
 			`transposed x column mismatch at {index}`
 		)
 		assert(
 			buffer.readu8(cap2.bytes, 5 + 4 * EVENTS + (index - 1)) == 0,
-			`transposed y column should xor to zero at {index}`
+			`transposed y column should sub to zero at {index}`
 		)
 		assert(
 			buffer.readu8(cap2.bytes, 5 + 5 * EVENTS + (index - 1)) == 0,
-			`transposed z column should xor to zero at {index}`
+			`transposed z column should sub to zero at {index}`
 		)
 	end
 
 	local after = statsSnapshot()
 	assert(after.encoded - before.encoded == 1, "frame 2 did not delta encode")
 	assert(after.raw - before.raw == 0, "frame 2 wrongly chose raw")
-	assert(after.xor - before.xor == 1, "frame 2 did not choose xor")
+	assert(after.sub - before.sub == 1, "frame 2 did not choose sub")
+	assert(after.xor - before.xor == 0, "frame 2 wrongly chose xor")
 	assert(after.transposed - before.transposed == 1, "frame 2 did not transpose")
 	assert(
 		after.transposedBytes - before.transposedBytes == EVENTS * ENTITY_FIELDS,
@@ -378,7 +385,7 @@ do
 	assertSameEvents("frame 2 roundtrip", cap2.bytes, frame2, cap1.packetId)
 end
 
--- [ Scenario 2: scarce zeros hold the transpose gate closed ]
+-- [ Scenario 2: all-moving general payloads still transpose with SUB ]
 
 do
 	local p2 = { name = "ashoka" }
@@ -404,12 +411,16 @@ do
 	local cap1, cap2 = captures[first], captures[second]
 	assert(cap1.flags == RELIABLE_TRACKED_FLAG, `frame 1 flags {string.format("%04x", cap1.flags)}`)
 	assert(cap1.count == 1 and cap1.runCount == EVENTS, "frame 1 run shape drifted")
-	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG)
+	local expectedFlags = bit32.bor(
+		RELIABLE_TRACKED_FLAG,
+		bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, RELIABLE_TRANSPOSED_FLAG))
+	)
 	assert(cap2.flags == expectedFlags, `frame 2 flags {string.format("%04x", cap2.flags)}`)
 
 	local after = statsSnapshot()
 	assert(after.encoded - before.encoded == 1, "frame 2 did not delta encode")
-	assert(after.transposed == deltaTransposedBefore, "transpose fired with nearly no zeros")
+	assert(after.sub - before.sub == 1, "frame 2 did not choose sub")
+	assert(after.transposed - deltaTransposedBefore == 1, "all-moving general batch did not transpose")
 
 	assert(Batcher.decodeClientReliablePayload(p2, cap1.bytes) == true, "frame 1 decode rejected")
 	assertSameEvents("moving frame 1 roundtrip", cap1.bytes, frame1, cap1.packetId)
@@ -456,11 +467,12 @@ do
 	assert(cap1.count == 2, `two-run frame 1 item count {cap1.count}`)
 	assert(cap1.runCount == EVENTS, `first run count {cap1.runCount}`)
 	assert(cap2.count == 2, `two-run frame 2 item count {cap2.count}`)
-	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG)
+	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG))
 	assert(cap2.flags == expectedFlags, `two-run frame 2 flags {string.format("%04x", cap2.flags)}`)
 
 	local after = statsSnapshot()
 	assert(after.encoded - before.encoded == 1, "frame 2 did not delta encode")
+	assert(after.sub - before.sub == 1, "two-run frame 2 did not choose sub")
 	assert(after.transposed == deltaTransposedBefore, "transpose fired on a two-run batch")
 
 	-- Both frame 2 runs decode back: entities through the delta path, pings
@@ -491,7 +503,7 @@ do
 	end
 end
 
--- [ Scenario 4: odd matrix transpose and non-16-byte XOR tail ]
+-- [ Scenario 4: odd matrix transpose and non-16-byte SUB tail ]
 
 do
 	local OddRow = Packet.definePacket({
@@ -551,7 +563,10 @@ do
 	local second = flush()
 
 	local cap1, cap2 = captures[first], captures[second]
-	local expectedFlags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG, RELIABLE_TRANSPOSED_FLAG)
+	local expectedFlags = bit32.bor(
+		RELIABLE_TRACKED_FLAG,
+		bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, RELIABLE_TRANSPOSED_FLAG))
+	)
 	assert(buffer.len(cap1.bytes) == 5 + ODD_ROWS * ODD_WIDTH, "odd shape batch size mismatch")
 	assert(cap2.flags == expectedFlags, `odd shape frame 2 flags {string.format("%04x", cap2.flags)}`)
 
@@ -559,7 +574,7 @@ do
 		for row = 0, ODD_ROWS - 1 do
 			local gotByte = buffer.readu8(cap2.bytes, 5 + col * ODD_ROWS + row)
 			if col >= 4 and col <= 17 then
-				assert(gotByte == 0, `odd shape constant column {col} row {row} must xor to 0`)
+				assert(gotByte == 0, `odd shape constant column {col} row {row} must sub to 0`)
 			end
 		end
 	end
@@ -578,7 +593,7 @@ do
 	for col = 0, ODD_WIDTH - 1 do
 		for row = 0, ODD_ROWS - 1 do
 			local srcOff = 5 + row * ODD_WIDTH + col
-			local expected = bit32.bxor(buffer.readu8(rawFrame2, srcOff), buffer.readu8(cap1.bytes, srcOff))
+			local expected = bit32.band(buffer.readu8(rawFrame2, srcOff) - buffer.readu8(cap1.bytes, srcOff), 0xFF)
 			local got = buffer.readu8(cap2.bytes, 5 + col * ODD_ROWS + row)
 			assert(got == expected, `odd shape transposed byte mismatch col={col} row={row}`)
 		end
@@ -1145,6 +1160,781 @@ do
 			return BIG
 		end)
 		assert(#heads == 2 and heads[1] == 0xA1 and heads[2] == 0xB2, "grown batch values mismatch")
+	end
+end
+
+-- [ Scenario 8: bitpacked stays XOR and structured text uses SUB|TRANSPOSED while chat stays raw ]
+
+do
+	local BoolBatch = Packet.definePacket({
+		name = "BoolBatchS8",
+		schema = { flags = Types.array(Types.bool) },
+		reliable = true,
+	})
+	local BOOL_ROWS = 40
+	local BOOL_LEN = 100
+
+	local function buildBools(frame: number, flipAll: boolean): { { boolean } }
+		local out = table.create(BOOL_ROWS)
+		for r = 1, BOOL_ROWS do
+			local arr = table.create(BOOL_LEN)
+			for i = 1, BOOL_LEN do
+				local base = (i + r) % 2 == 0
+				if flipAll then
+					arr[i] = if frame == 2 then not base else base
+				else
+					arr[i] = if (i + frame + r) % 29 == 0 then not base else base
+				end
+			end
+			out[r] = arr
+		end
+		return out
+	end
+
+	local function decodeBoolRows(bytes: buffer, player: any, expectedPid: number): { { boolean } }
+		local out: { { boolean } } = {}
+		Batcher.processBatch(bytes, player, function(pid: number, b: buffer, off: number): number?
+			assert(pid == expectedPid, "bool batch unexpected packet id")
+			local count = buffer.readu16(b, off)
+			local byteCount = math.ceil(count / 8)
+			local arr = table.create(count)
+			for i = 1, count do
+				local byte = buffer.readu8(b, off + 2 + (i - 1) // 8)
+				arr[i] = bit32.band(bit32.rshift(byte, (i - 1) % 8), 1) == 1
+			end
+			table.insert(out, arr)
+			return 2 + byteCount
+		end)
+		return out
+	end
+
+	local pb = { name = "boolxor_sparse" }
+	table.insert(currentPlayers, pb)
+	local b1 = buildBools(1, false)
+	local b2 = buildBools(2, false)
+	local sBefore = statsSnapshot()
+	for r = 1, BOOL_ROWS do
+		BoolBatch:fireClient(pb, { flags = b1[r] })
+	end
+	local bc1 = captures[flush()]
+	for r = 1, BOOL_ROWS do
+		BoolBatch:fireClient(pb, { flags = b2[r] })
+	end
+	local bc2 = captures[flush()]
+	local sAfter = statsSnapshot()
+	assert(
+		bc2.flags == bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_TRANSPOSED_FLAG)),
+		`bitpacked sparse flags {string.format("%04x", bc2.flags)}`
+	)
+	assert(sAfter.xor - sBefore.xor == 1, "bitpacked sparse did not choose xor")
+	assert(sAfter.sub - sBefore.sub == 0, "bitpacked sparse wrongly chose sub")
+	assert(Batcher.decodeClientReliablePayload(pb, bc1.bytes), "bool sparse f1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pb, bc2.bytes), "bool sparse f2 decode failed")
+	local db2 = decodeBoolRows(bc2.bytes, pb, bc1.packetId)
+	assert(#db2 == BOOL_ROWS, "bool sparse row count mismatch")
+	for r = 1, BOOL_ROWS do
+		for i = 1, BOOL_LEN do
+			assert(db2[r][i] == b2[r][i], `bool sparse mismatch r={r} i={i}`)
+		end
+	end
+
+	local pbd = { name = "boolxor_dense" }
+	table.insert(currentPlayers, pbd)
+	local d1 = buildBools(1, true)
+	local d2 = buildBools(2, true)
+	local sdBefore = statsSnapshot()
+	for r = 1, BOOL_ROWS do
+		BoolBatch:fireClient(pbd, { flags = d1[r] })
+	end
+	local dc1 = captures[flush()]
+	for r = 1, BOOL_ROWS do
+		BoolBatch:fireClient(pbd, { flags = d2[r] })
+	end
+	local dc2 = captures[flush()]
+	local sdAfter = statsSnapshot()
+	assert(
+		dc2.flags == bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG),
+		`bitpacked dense flags {string.format("%04x", dc2.flags)}`
+	)
+	assert(sdAfter.xor - sdBefore.xor == 1, "bitpacked dense did not choose xor")
+	assert(sdAfter.sub - sdBefore.sub == 0, "bitpacked dense wrongly chose sub")
+	assert(sdAfter.transposed - sdBefore.transposed == 0, "bitpacked dense wrongly transposed")
+	assert(Batcher.decodeClientReliablePayload(pbd, dc1.bytes), "bool dense f1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pbd, dc2.bytes), "bool dense f2 decode failed")
+	local dd2 = decodeBoolRows(dc2.bytes, pbd, dc1.packetId)
+	for r = 1, BOOL_ROWS do
+		for i = 1, BOOL_LEN do
+			assert(dd2[r][i] == d2[r][i], `bool dense mismatch r={r} i={i}`)
+		end
+	end
+
+	local StructText = Packet.definePacket({
+		name = "StructTextS8",
+		schema = { msg = Types.string8 },
+		reliable = true,
+	})
+	local function decodeTextRows(bytes: buffer, player: any, expectedPid: number): { string }
+		local out: { string } = {}
+		Batcher.processBatch(bytes, player, function(pid: number, b: buffer, off: number): number?
+			assert(pid == expectedPid, "struct text unexpected packet id")
+			local len = buffer.readu8(b, off)
+			table.insert(out, buffer.readstring(b, off + 1, len))
+			return 1 + len
+		end)
+		return out
+	end
+
+	-- Uniform scoreboard strings ticking +1 (40 rows x 19 B = 760 B >= 512 B)
+	local SCORE_ROWS = 40
+	local function buildScore(frame: number): { { msg: string } }
+		local out = table.create(SCORE_ROWS)
+		for r = 1, SCORE_ROWS do
+			out[r] = { msg = string.format("User%06d: %03d HP", 100000 + r * 37, (frame + r) % 100) }
+		end
+		return out
+	end
+
+	for _, dbg in { false, true } do
+		local pt = { name = `struct_text_{dbg}` }
+		table.insert(currentPlayers, pt)
+		Batcher.setDebugGcEnabled(dbg)
+		local st1 = buildScore(10)
+		local st2 = buildScore(11)
+		for r = 1, SCORE_ROWS do
+			StructText:fireClient(pt, st1[r])
+		end
+		local tc1 = captures[flush()]
+		local tBefore = statsSnapshot()
+		for r = 1, SCORE_ROWS do
+			StructText:fireClient(pt, st2[r])
+		end
+		local tc2 = captures[flush()]
+		local tAfter = statsSnapshot()
+		Batcher.setDebugGcEnabled(false)
+
+		assert(
+			tc2.flags
+				== bit32.bor(
+					RELIABLE_TRACKED_FLAG,
+					bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, RELIABLE_TRANSPOSED_FLAG))
+				),
+			`structured text (dbg={dbg}) flags {string.format("%04x", tc2.flags)}`
+		)
+		assert(tAfter.sub - tBefore.sub == 1, `structured text (dbg={dbg}) did not choose sub`)
+		assert(tAfter.transposed - tBefore.transposed == 1, `structured text (dbg={dbg}) did not transpose`)
+
+		assert(Batcher.decodeClientReliablePayload(pt, tc1.bytes), "struct text f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(pt, tc2.bytes), "struct text f2 decode failed")
+		if dbg then
+			local exactZeros = 0
+			for off = 2, buffer.len(tc1.bytes) - 1 do
+				if buffer.readu8(tc1.bytes, off) == buffer.readu8(tc2.bytes, off) then
+					exactZeros += 1
+				end
+			end
+			assert(
+				tAfter.zeroBytes - tBefore.zeroBytes == exactZeros,
+				`structured text deltaZeroBytes mismatch: got {tAfter.zeroBytes - tBefore.zeroBytes} expected {exactZeros}`
+			)
+		end
+		local dt2 = decodeTextRows(tc2.bytes, pt, tc1.packetId)
+		for r = 1, SCORE_ROWS do
+			assert(dt2[r] == st2[r].msg, `structured text row {r} mismatch`)
+		end
+	end
+
+	-- Random English chat (32 rows x 41 B = 1312 B >= 512 B) with 0% and 75% shared prefix must stay raw
+	local words = { "hello", "world", "nice", "shot", "rush", "mid", "trade", "sword", "gold", "heal", "lag", "camp" }
+	local seed = 1337
+	local function nextRand(): number
+		seed = (seed * 1103515245 + 12345) % 2147483648
+		return seed
+	end
+	local function buildChat(prefix: string, rows: number, totalLen: number): { { msg: string } }
+		local out = table.create(rows)
+		local tailLen = totalLen - #prefix
+		for r = 1, rows do
+			local parts = {}
+			local size = 0
+			while size < tailLen do
+				local w = words[(nextRand() % #words) + 1]
+				table.insert(parts, w)
+				size += #w + 1
+			end
+			local tail = string.sub(table.concat(parts, " "), 1, tailLen)
+			while #tail < tailLen do
+				tail ..= " "
+			end
+			out[r] = { msg = prefix .. tail }
+		end
+		return out
+	end
+
+	for _, prefix in { "", string.rep("A", 30) } do
+		local pc = { name = `chat_{#prefix}` }
+		table.insert(currentPlayers, pc)
+		local m1 = buildChat(prefix, 32, 40)
+		local m2 = buildChat(prefix, 32, 40)
+		for r = 1, 32 do
+			StructText:fireClient(pc, m1[r])
+		end
+		local cc1 = captures[flush()]
+		local cBefore = statsSnapshot()
+		for r = 1, 32 do
+			StructText:fireClient(pc, m2[r])
+		end
+		local cc2 = captures[flush()]
+		local cAfter = statsSnapshot()
+		assert(cc2.flags == RELIABLE_TRACKED_FLAG, `chat prefix={#prefix} flags {string.format("%04x", cc2.flags)}`)
+		assert(cAfter.raw - cBefore.raw == 1, `chat prefix={#prefix} did not stay raw`)
+		assert(cAfter.transposed - cBefore.transposed == 0, `chat prefix={#prefix} wrongly transposed`)
+		assert(Batcher.decodeClientReliablePayload(pc, cc1.bytes), "chat f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(pc, cc2.bytes), "chat f2 decode failed")
+		local dm2 = decodeTextRows(cc2.bytes, pc, cc1.packetId)
+		for r = 1, 32 do
+			assert(dm2[r] == m2[r].msg, `chat prefix={#prefix} row {r} mismatch`)
+		end
+	end
+end
+
+-- [ Scenario 9: v0.7.0 XOR compat, width=1 no transpose, static skip transpose, 0x0FFF split, crafted headers ]
+
+do
+	-- v0.7.0 plain XOR (0xC001) and transposed XOR (0xE001) decode byte-exact
+	local pCompat = { name = "v070_compat" }
+	table.insert(currentPlayers, pCompat)
+	local f1 = buildEvents(1, "transpose")
+	local f2 = buildEvents(2, "transpose")
+	for i = 1, EVENTS do
+		EntityFrame:fireClient(pCompat, f1[i])
+	end
+	local cRaw1 = captures[flush()]
+	for i = 1, EVENTS do
+		EntityFrame:fireClient(pCompat, f2[i])
+	end
+	local cRaw2 = captures[flush()]
+
+	-- Synthesize clean raw frame 1 and frame 2 buffers by decoding once into separate copies
+	local raw1 = buffer.create(buffer.len(cRaw1.bytes))
+	buffer.copy(raw1, 0, cRaw1.bytes, 0, buffer.len(cRaw1.bytes))
+	assert(Batcher.decodeClientReliablePayload(pCompat, raw1), "compat raw1 decode failed")
+
+	local raw2 = buffer.create(buffer.len(cRaw2.bytes))
+	buffer.copy(raw2, 0, cRaw2.bytes, 0, buffer.len(cRaw2.bytes))
+	assert(Batcher.decodeClientReliablePayload(pCompat, raw2), "compat raw2 decode failed")
+
+	local bLen = buffer.len(raw1)
+	local legacyPlain = buffer.create(bLen)
+	buffer.writeu16(legacyPlain, 0, 0xC001)
+	for off = 2, bLen - 1 do
+		buffer.writeu8(legacyPlain, off, bit32.bxor(buffer.readu8(raw2, off), buffer.readu8(raw1, off)))
+	end
+
+	local legacyTransposed = buffer.create(bLen)
+	buffer.writeu16(legacyTransposed, 0, 0xE001)
+	for off = 2, 4 do
+		buffer.writeu8(legacyTransposed, off, bit32.bxor(buffer.readu8(raw2, off), buffer.readu8(raw1, off)))
+	end
+	for col = 0, ENTITY_FIELDS - 1 do
+		for row = 0, EVENTS - 1 do
+			local srcOff = 5 + row * ENTITY_FIELDS + col
+			buffer.writeu8(
+				legacyTransposed,
+				5 + col * EVENTS + row,
+				bit32.bxor(buffer.readu8(raw2, srcOff), buffer.readu8(raw1, srcOff))
+			)
+		end
+	end
+
+	local pLeg1 = { name = "v070_plain" }
+	local seed1 = buffer.create(bLen)
+	buffer.copy(seed1, 0, cRaw1.bytes, 0, bLen)
+	assert(Batcher.decodeClientReliablePayload(pLeg1, seed1), "legacy plain seed failed")
+	assert(Batcher.decodeClientReliablePayload(pLeg1, legacyPlain), "legacy 0xC001 decode failed")
+	assertSameEvents("v0.7.0 plain XOR roundtrip", legacyPlain, f2, cRaw1.packetId)
+
+	local pLeg2 = { name = "v070_transposed" }
+	local seed2 = buffer.create(bLen)
+	buffer.copy(seed2, 0, cRaw1.bytes, 0, bLen)
+	assert(Batcher.decodeClientReliablePayload(pLeg2, seed2), "legacy transposed seed failed")
+	assert(Batcher.decodeClientReliablePayload(pLeg2, legacyTransposed), "legacy 0xE001 decode failed")
+	assertSameEvents("v0.7.0 transposed XOR roundtrip", legacyTransposed, f2, cRaw1.packetId)
+
+	-- width == 1 (600 rows x 1 B >= 512 B) chooses SUB without TRANSPOSED
+	local SingleB = Packet.definePacket({
+		name = "SingleB_S9",
+		schema = { v = Types.u8 },
+		reliable = true,
+	})
+	local pw = { name = "width1_s9" }
+	table.insert(currentPlayers, pw)
+	for i = 1, 600 do
+		SingleB:fireClient(pw, { v = i % 256 })
+	end
+	local w1 = captures[flush()]
+	local wBefore = statsSnapshot()
+	for i = 1, 600 do
+		SingleB:fireClient(pw, { v = (i + 3) % 256 })
+	end
+	local w2 = captures[flush()]
+	local wAfter = statsSnapshot()
+	assert(
+		w2.flags == bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG)),
+		`width=1 flags {string.format("%04x", w2.flags)}`
+	)
+	assert(wAfter.transposed - wBefore.transposed == 0, "width=1 wrongly transposed")
+	assert(Batcher.decodeClientReliablePayload(pw, w1.bytes), "width=1 f1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pw, w2.bytes), "width=1 f2 decode failed")
+	local gotW = {}
+	Batcher.processBatch(w2.bytes, pw, function(_pid: number, b: buffer, off: number): number?
+		table.insert(gotW, buffer.readu8(b, off))
+		return 1
+	end)
+	assert(#gotW == 600 and gotW[1] == 4 and gotW[600] == (603 % 256), "width=1 decoded values mismatch")
+
+	-- Identical static EntityFrame skips transpose for both debugGcEnabled false and true
+	for _, dbg in { false, true } do
+		local ps = { name = `static_skip_{dbg}` }
+		table.insert(currentPlayers, ps)
+		Batcher.setDebugGcEnabled(dbg)
+		local sf = buildEvents(1, "transpose")
+		for i = 1, EVENTS do
+			EntityFrame:fireClient(ps, sf[i])
+		end
+		local sc1 = captures[flush()]
+		local ssBefore = statsSnapshot()
+		for i = 1, EVENTS do
+			EntityFrame:fireClient(ps, sf[i])
+		end
+		local sc2 = captures[flush()]
+		local ssAfter = statsSnapshot()
+		Batcher.setDebugGcEnabled(false)
+		assert(
+			sc2.flags == bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG)),
+			`static entity (dbg={dbg}) flags {string.format("%04x", sc2.flags)}`
+		)
+		assert(ssAfter.transposed - ssBefore.transposed == 0, `static entity (dbg={dbg}) wrongly transposed`)
+		assert(Batcher.decodeClientReliablePayload(ps, sc1.bytes), "static f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(ps, sc2.bytes), "static f2 decode failed")
+		assertSameEvents(`static roundtrip dbg={dbg}`, sc2.bytes, sf, sc1.packetId)
+	end
+
+	-- 4,096 alternating top-level items split cleanly at 0x0FFF (4,095 + 1)
+	local pMax = { name = "split_0fff" }
+	table.insert(currentPlayers, pMax)
+	local beforeMax = #captures
+	local AltA = Packet.definePacket({ name = "AltA_S9", schema = { v = Types.u8 }, reliable = true })
+	local AltB = Packet.definePacket({ name = "AltB_S9", schema = { v = Types.u8 }, reliable = true })
+	for i = 1, 2048 do
+		AltA:fireClient(pMax, { v = i % 256 })
+		AltB:fireClient(pMax, { v = (i * 2) % 256 })
+	end
+	flush()
+	assert(#captures - beforeMax == 2, `expected 2 batches for 4096 items, got {#captures - beforeMax}`)
+	local cm1, cm2 = captures[beforeMax + 1], captures[beforeMax + 2]
+	assert(cm1.count == 0x0FFF, `first split batch count {cm1.count}, expected 4095`)
+	assert(cm2.count == 1, `second split batch count {cm2.count}, expected 1`)
+	assert(Batcher.decodeClientReliablePayload(pMax, cm1.bytes), "0x0FFF batch 1 decode failed")
+	assert(Batcher.decodeClientReliablePayload(pMax, cm2.bytes), "0x0FFF batch 2 decode failed")
+	local totalDecoded = 0
+	for _, cap in { cm1, cm2 } do
+		Batcher.processBatch(cap.bytes, pMax, function(): number?
+			totalDecoded += 1
+			return 1
+		end)
+	end
+	assert(totalDecoded == 4096, `0x0FFF total decoded {totalDecoded}, expected 4096`)
+
+	-- Crafted headers: untracked+sub, tracked+no-delta+sub, wrong-len+sub
+	local pCraft = { name = "crafted_s9" }
+	local untrackedSub = buffer.create(4)
+	buffer.writeu16(untrackedSub, 0, bit32.bor(RELIABLE_SUB_FLAG, 1))
+	buffer.writeu8(untrackedSub, 2, 1)
+	buffer.writeu8(untrackedSub, 3, 42)
+	assert(Batcher.decodeClientReliablePayload(pCraft, untrackedSub) == true, "untracked+sub must pass through")
+	assert(buffer.readu16(untrackedSub, 0) == bit32.bor(RELIABLE_SUB_FLAG, 1), "untracked+sub must not be rewritten")
+
+	local keyframeSub = buffer.create(4)
+	buffer.writeu16(keyframeSub, 0, bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_SUB_FLAG, 1)))
+	buffer.writeu8(keyframeSub, 2, 1)
+	buffer.writeu8(keyframeSub, 3, 77)
+	assert(Batcher.decodeClientReliablePayload(pCraft, keyframeSub) == true, "tracked+no-delta+sub must store raw")
+	assert(buffer.readu16(keyframeSub, 0) == 1 and buffer.readu8(keyframeSub, 3) == 77, "keyframe+sub header/body")
+
+	local badLenSub = buffer.create(6)
+	buffer.writeu16(
+		badLenSub,
+		0,
+		bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, 1)))
+	)
+	assert(Batcher.decodeClientReliablePayload(pCraft, badLenSub) == false, "wrong-len+sub must fail closed")
+end
+
+-- [ Scenario 10: same-length cross-shape transitions never corrupt or desync ]
+
+do
+	local Fix12S10 = Packet.definePacket({
+		name = "Fix12S10",
+		schema = {
+			a = Types.u32,
+			b = Types.u32,
+			c = Types.u32,
+		},
+		reliable = true,
+	})
+	local Fix4S10 = Packet.definePacket({
+		name = "Fix4S10",
+		schema = { v = Types.u32 },
+		reliable = true,
+	})
+	local VarU8S10 = Packet.definePacket({
+		name = "VarU8S10",
+		schema = { data = Types.array(Types.u8) },
+		reliable = true,
+	})
+	local BoolS10 = Packet.definePacket({
+		name = "BoolS10",
+		schema = { flags = Types.array(Types.bool) },
+		reliable = true,
+	})
+	local TextS10 = Packet.definePacket({
+		name = "TextS10",
+		schema = { msg = Types.string8 },
+		reliable = true,
+	})
+
+	local PLAIN_SUB = bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG))
+	local TRANS_SUB = bit32.bor(PLAIN_SUB, RELIABLE_TRANSPOSED_FLAG)
+	local PLAIN_XOR = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG)
+	local TRANS_XOR = bit32.bor(PLAIN_XOR, RELIABLE_TRANSPOSED_FLAG)
+
+	-- 10a: Fixed general 100x6B -> 50x12B -> 50x12B (all len = 605)
+	do
+		local p = { name = "s10_fix_fix" }
+		table.insert(currentPlayers, p)
+		for i = 1, 100 do
+			EntityFrame:fireClient(p, { id = i, x = i, y = i, z = i, orientation = i, animation = i })
+		end
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 605, `s10a f1 len {buffer.len(c1.bytes)}`)
+
+		local expected2 = table.create(50)
+		for i = 1, 50 do
+			local row = { a = i * 10 + 1, b = i * 20 + 2, c = i * 30 + 3 }
+			expected2[i] = row
+			Fix12S10:fireClient(p, row)
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 605, `s10a f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == PLAIN_SUB, `s10a f2 flags {string.format("%04x", c2.flags)}`)
+
+		local expected3 = table.create(50)
+		for i = 1, 50 do
+			local row = { a = i * 10 + 2, b = i * 20 + 2, c = i * 30 + 4 }
+			expected3[i] = row
+			Fix12S10:fireClient(p, row)
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_SUB, `s10a f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10a f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10a f2 decode failed")
+		local pid2 = buffer.readu8(c2.bytes, 3)
+		local got2: { any } = {}
+		Batcher.processBatch(c2.bytes, p, function(pid: number, b: buffer, off: number): number?
+			assert(pid == pid2, "s10a f2 pid")
+			table.insert(
+				got2,
+				{ a = buffer.readu32(b, off), b = buffer.readu32(b, off + 4), c = buffer.readu32(b, off + 8) }
+			)
+			return 12
+		end)
+		assert(#got2 == 50, "s10a f2 count")
+		for i = 1, 50 do
+			assert(
+				got2[i].a == expected2[i].a and got2[i].b == expected2[i].b and got2[i].c == expected2[i].c,
+				`s10a f2 row {i} mismatch`
+			)
+		end
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10a f3 decode failed")
+		local got3: { any } = {}
+		Batcher.processBatch(c3.bytes, p, function(pid: number, b: buffer, off: number): number?
+			assert(pid == pid2, "s10a f3 pid")
+			table.insert(
+				got3,
+				{ a = buffer.readu32(b, off), b = buffer.readu32(b, off + 4), c = buffer.readu32(b, off + 8) }
+			)
+			return 12
+		end)
+		assert(#got3 == 50, "s10a f3 count")
+		for i = 1, 50 do
+			assert(
+				got3[i].a == expected3[i].a and got3[i].b == expected3[i].b and got3[i].c == expected3[i].c,
+				`s10a f3 row {i} mismatch`
+			)
+		end
+	end
+
+	-- 10b: Long-run offset=7 (256x4B) -> short-run offset=5 (171x6B) -> (171x6B) (all len = 1031)
+	do
+		local p = { name = "s10_long_short" }
+		table.insert(currentPlayers, p)
+		for i = 1, 256 do
+			Fix4S10:fireClient(p, { v = i * 9 })
+		end
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 1031, `s10b f1 len {buffer.len(c1.bytes)}`)
+
+		local expected2 = table.create(171)
+		for i = 1, 171 do
+			local row = {
+				id = i % 256,
+				x = (i * 3) % 256,
+				y = (i * 5) % 256,
+				z = (i * 7) % 256,
+				orientation = i % 256,
+				animation = (i + 1) % 256,
+			}
+			expected2[i] = row
+			EntityFrame:fireClient(p, row)
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 1031, `s10b f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == PLAIN_SUB, `s10b f2 flags {string.format("%04x", c2.flags)}`)
+
+		local expected3 = table.create(171)
+		for i = 1, 171 do
+			local row = {
+				id = i % 256,
+				x = (i * 3 + 1) % 256,
+				y = (i * 5) % 256,
+				z = (i * 7 + 2) % 256,
+				orientation = i % 256,
+				animation = (i + 2) % 256,
+			}
+			expected3[i] = row
+			EntityFrame:fireClient(p, row)
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_SUB, `s10b f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10b f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10b f2 decode failed")
+		local pid2 = buffer.readu8(c2.bytes, 3)
+		assertSameEvents("s10b f2", c2.bytes, expected2, pid2)
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10b f3 decode failed")
+		assertSameEvents("s10b f3", c3.bytes, expected3, pid2)
+	end
+
+	-- 10c: Multi-run (605B, itemCount=2) -> single-run 100x6B (605B) -> single-run 100x6B (605B)
+	do
+		local p = { name = "s10_multi_single" }
+		table.insert(currentPlayers, p)
+		for i = 1, 98 do
+			EntityFrame:fireClient(p, { id = i, x = i, y = i, z = i, orientation = i, animation = i })
+		end
+		VarU8S10:fireClient(p, { data = table.create(7, 0x5A) })
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 605 and c1.count == 2, `s10c f1 len={buffer.len(c1.bytes)} count={c1.count}`)
+
+		local expected2 = table.create(100)
+		local expected3 = table.create(100)
+		for i = 1, 100 do
+			expected2[i] = { id = i, x = i + 1, y = i, z = i, orientation = i, animation = i }
+			expected3[i] = { id = i, x = i + 2, y = i, z = i, orientation = i, animation = i }
+			EntityFrame:fireClient(p, expected2[i])
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 605, `s10c f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == PLAIN_SUB, `s10c f2 flags {string.format("%04x", c2.flags)}`)
+
+		for i = 1, 100 do
+			EntityFrame:fireClient(p, expected3[i])
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_SUB, `s10c f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10c f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10c f2 decode failed")
+		local pid2 = buffer.readu8(c2.bytes, 3)
+		assertSameEvents("s10c f2", c2.bytes, expected2, pid2)
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10c f3 decode failed")
+		assertSameEvents("s10c f3", c3.bytes, expected3, pid2)
+	end
+
+	-- 10d: Variable VarU8 20x32B -> 40x16B -> 40x16B (all len = 645)
+	do
+		local p = { name = "s10_var_var" }
+		table.insert(currentPlayers, p)
+		for i = 1, 20 do
+			VarU8S10:fireClient(p, { data = table.create(30, i) })
+		end
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 645, `s10d f1 len {buffer.len(c1.bytes)}`)
+
+		for i = 1, 40 do
+			VarU8S10:fireClient(p, { data = table.create(14, i) })
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 645, `s10d f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == PLAIN_SUB, `s10d f2 flags {string.format("%04x", c2.flags)}`)
+
+		for i = 1, 40 do
+			VarU8S10:fireClient(p, { data = table.create(14, i + 1) })
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_SUB, `s10d f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10d f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10d f2 decode failed")
+		local d2Count, d2First, d2Last = 0, 0, 0
+		Batcher.processBatch(c2.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local len = buffer.readu16(b, off)
+			assert(len == 14, `s10d f2 element len {len}`)
+			d2Count += 1
+			if d2Count == 1 then
+				d2First = buffer.readu8(b, off + 2)
+			elseif d2Count == 40 then
+				d2Last = buffer.readu8(b, off + 2)
+			end
+			return 2 + len
+		end)
+		assert(d2Count == 40 and d2First == 1 and d2Last == 40, "s10d f2 decoded mismatch")
+
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10d f3 decode failed")
+		local d3Count, d3First, d3Last = 0, 0, 0
+		Batcher.processBatch(c3.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local len = buffer.readu16(b, off)
+			assert(len == 14, `s10d f3 element len {len}`)
+			d3Count += 1
+			if d3Count == 1 then
+				d3First = buffer.readu8(b, off + 2)
+			elseif d3Count == 40 then
+				d3Last = buffer.readu8(b, off + 2)
+			end
+			return 2 + len
+		end)
+		assert(d3Count == 40 and d3First == 2 and d3Last == 41, "s10d f3 decoded mismatch")
+	end
+
+	-- 10e: Bitpacked BoolS10 40x15B (100 bools) -> 60x10B (60 bools) -> 60x10B (all len = 605)
+	do
+		local p = { name = "s10_bool_bool" }
+		table.insert(currentPlayers, p)
+		for r = 1, 40 do
+			local arr = table.create(100, false)
+			arr[(r % 100) + 1] = true
+			BoolS10:fireClient(p, { flags = arr })
+		end
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 605, `s10e f1 len {buffer.len(c1.bytes)}`)
+
+		local exp2 = table.create(60)
+		local exp3 = table.create(60)
+		for r = 1, 60 do
+			local a2 = table.create(60, false)
+			local a3 = table.create(60, false)
+			a2[r] = true
+			a3[r] = true
+			if r % 10 == 0 then
+				a3[(r % 60) + 1] = true
+			end
+			exp2[r] = a2
+			exp3[r] = a3
+			BoolS10:fireClient(p, { flags = a2 })
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 605, `s10e f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == PLAIN_XOR, `s10e f2 flags {string.format("%04x", c2.flags)}`)
+
+		for r = 1, 60 do
+			BoolS10:fireClient(p, { flags = exp3[r] })
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_XOR, `s10e f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10e f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10e f2 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10e f3 decode failed")
+		local count2 = 0
+		Batcher.processBatch(c2.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local cnt = buffer.readu16(b, off)
+			assert(cnt == 60, `s10e f2 bool count {cnt}`)
+			count2 += 1
+			for i = 1, cnt do
+				local byte = buffer.readu8(b, off + 2 + (i - 1) // 8)
+				local gotBit = bit32.band(bit32.rshift(byte, (i - 1) % 8), 1) == 1
+				assert(gotBit == exp2[count2][i], `s10e f2 bit mismatch row={count2} i={i}`)
+			end
+			return 2 + math.ceil(cnt / 8)
+		end)
+		assert(count2 == 60, `s10e f2 rows {count2}`)
+		local count3 = 0
+		Batcher.processBatch(c3.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local cnt = buffer.readu16(b, off)
+			assert(cnt == 60, `s10e f3 bool count {cnt}`)
+			count3 += 1
+			for i = 1, cnt do
+				local byte = buffer.readu8(b, off + 2 + (i - 1) // 8)
+				local gotBit = bit32.band(bit32.rshift(byte, (i - 1) % 8), 1) == 1
+				assert(gotBit == exp3[count3][i], `s10e f3 bit mismatch row={count3} i={i}`)
+			end
+			return 2 + math.ceil(cnt / 8)
+		end)
+		assert(count3 == 60, `s10e f3 rows {count3}`)
+	end
+
+	-- 10f: Structured text 20x40B -> 40x20B -> 40x20B (all len = 805)
+	do
+		local p = { name = "s10_text_text" }
+		table.insert(currentPlayers, p)
+		for r = 1, 20 do
+			TextS10:fireClient(p, { msg = string.format("Item_%02d_StaticTemplatePayload_000000001", r) })
+		end
+		local c1 = captures[flush()]
+		assert(buffer.len(c1.bytes) == 805, `s10f f1 len {buffer.len(c1.bytes)}`)
+
+		local exp2 = table.create(40)
+		local exp3 = table.create(40)
+		for r = 1, 40 do
+			exp2[r] = string.format("User%06d: %03d HP!", 200000 + r * 7, 10 + r)
+			exp3[r] = string.format("User%06d: %03d HP!", 200000 + r * 7, 11 + r)
+			TextS10:fireClient(p, { msg = exp2[r] })
+		end
+		local c2 = captures[flush()]
+		assert(buffer.len(c2.bytes) == 805, `s10f f2 len {buffer.len(c2.bytes)}`)
+		assert(c2.flags == RELIABLE_TRACKED_FLAG, `s10f f2 flags {string.format("%04x", c2.flags)}`)
+
+		for r = 1, 40 do
+			TextS10:fireClient(p, { msg = exp3[r] })
+		end
+		local c3 = captures[flush()]
+		assert(c3.flags == TRANS_SUB, `s10f f3 flags {string.format("%04x", c3.flags)}`)
+
+		assert(Batcher.decodeClientReliablePayload(p, c1.bytes), "s10f f1 decode failed")
+		assert(Batcher.decodeClientReliablePayload(p, c2.bytes), "s10f f2 decode failed")
+		local got2: { string } = {}
+		Batcher.processBatch(c2.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local len = buffer.readu8(b, off)
+			table.insert(got2, buffer.readstring(b, off + 1, len))
+			return 1 + len
+		end)
+		assert(#got2 == 40, `s10f f2 rows {#got2}`)
+		for r = 1, 40 do
+			assert(got2[r] == exp2[r], `s10f f2 row {r} mismatch`)
+		end
+
+		assert(Batcher.decodeClientReliablePayload(p, c3.bytes), "s10f f3 decode failed")
+		local got3: { string } = {}
+		Batcher.processBatch(c3.bytes, p, function(_pid: number, b: buffer, off: number): number?
+			local len = buffer.readu8(b, off)
+			table.insert(got3, buffer.readstring(b, off + 1, len))
+			return 1 + len
+		end)
+		assert(#got3 == 40, `s10f f3 rows {#got3}`)
+		for r = 1, 40 do
+			assert(got3[r] == exp3[r], `s10f f3 row {r} mismatch`)
+		end
 	end
 end
 
