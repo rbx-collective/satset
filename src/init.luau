@@ -137,7 +137,7 @@ function Satset.start(config: SatsetConfig?)
 				return -- Malformed data
 			end
 
-			-- Decode before guard, or a rejected reliable batch leaves XOR state behind
+			-- Decode before guard, or a rejected reliable batch leaves delta state behind
 			if not Batcher.decodeClientReliablePayload(player, payload) then
 				return
 			end
