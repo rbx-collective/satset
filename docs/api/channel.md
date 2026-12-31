@@ -40,7 +40,7 @@ Returned by `:create()`. Represents a single stateful instance on the server.
 
 ### `:set(fieldName: string, value: any)`
 
-Updates a field. The next flush sends that field, unless the entity is due for a keyframe.
+Updates a field. Writes whose encoded bytes match the current stored bytes are skipped and do not mark the field dirty (including quantized `f16` ties and identical `NaN` bit patterns). Otherwise the next flush sends that field, unless the entity is due for a keyframe.
 
 ### `:get(fieldName: string): any`
 
@@ -52,4 +52,4 @@ Returns a dictionary containing the full current state.
 
 ### `:destroy()`
 
-Marks the entity dead and stops syncing it. If the entity was already flushed to clients, the next flush sends a 9-byte reliable destroy message (`mask == 0`) that deletes client state and notifies `:onRemoved()` listeners. Calling `:destroy()` again or calling `:set()` on a destroyed handle does nothing.
+Marks the entity dead and stops syncing it. If the entity was already flushed to clients, the next flush packs a 9-byte reliable destroy record (`mask == 0`) that deletes client state and notifies `:onRemoved()` listeners. Calling `:destroy()` again or calling `:set()` on a destroyed handle does nothing.

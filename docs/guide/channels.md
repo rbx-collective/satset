@@ -4,7 +4,9 @@ Channels are Satset's state sync path. A packet represents an event. A channel r
 
 ## Delta Compression
 
-Channels send a full keyframe first. After that, `:set()` marks fields in a 32-bit dirty bitmask and the next flush sends only those field bytes. Periodic keyframes reset drift after dropped unreliable updates.
+Channels send a full keyframe first. After that, `:set()` compares the encoded field bytes against the current entity buffer and skips unchanged writes (including quantized `f16` ties and identical `NaN` bit patterns). Changed fields mark a 32-bit dirty bitmask, and each flush packs records into one reliable buffer per frame and splits unreliable buffers into chunks capped at 900 bytes (unless a single entity record exceeds 900 bytes). Periodic keyframes reset drift after dropped unreliable updates.
+
+Clients validate every record and field mask in a received batch before mutating any entity state or invoking callbacks. If any record is truncated, references an unknown channel, sets an unknown field bit, or leaves trailing bytes, the whole batch is dropped.
 
 ## Definition
 
