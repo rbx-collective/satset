@@ -6,23 +6,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 ## [0.8.0-rc.1] - 2026-12-31
 
-This release candidate ships the Channel state replication pass for 0.8.0, covering destroy tombstones, per-frame batching, late-join hydration, sequence ordering, and visibility scoping. Packet wire bytes and hot paths are unchanged from 0.7.0. Treat this as a pre-release while Channel benchmarks (#59) and broader Studio testing run.
+This release candidate brings Channel state replication up to 0.8.0 with destroy tombstones, frame batching, late-join hydration, sequence ordering, and visibility scoping. Packet wire bytes and hot paths match 0.7.0. Treat this build as a pre-release while Channel benchmarks (#59) run.
 
 ### Added
 
-- **Channel Removal Hook**: Added `Channel:onRemoved(callback)` on the client with isolated disconnect cleanup and `pcall` error handling (#60, closes #55).
-- **Late-Join Hydration**: Added `Channel.syncPlayer(player)`, `Channel.requestSync()`, `Channel.removePlayer(player)`, and optional `sendChannelToClient`, `sendChannelReady`, and `onChannelReady` hooks on `ChannelTransport` and `Bridge.channelTransport()`. Clients request a full snapshot on join over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
-- **Channel Visibility Scoping**: Added `ChannelConfig.group`, optional `target` on `channel:create()`, and `entity:setAudience(target?)` to scope channel entities to a `Group` or single `Player`. `Channel.syncPlayer()` filters late-join snapshots to entities visible to that player, and global-only channels run a dedicated fast path with no hot-path overhead (#64, closes #58).
+- **Channel removal hook.** Added `Channel:onRemoved(callback)` on the client with `pcall` dispatch and safe disconnect cleanup (#60, closes #55).
+- **Late-join hydration.** Added `Channel.syncPlayer(player)`, `Channel.requestSync()`, and `Channel.removePlayer(player)`, plus `sendChannelToClient`, `sendChannelReady`, and `onChannelReady` on `ChannelTransport` and `Bridge.channelTransport()`. Clients request a full snapshot on join over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
+- **Channel visibility scoping.** Added `ChannelConfig.group`, an optional `target` argument on `channel:create()`, and `entity:setAudience(target?)` to scope entities to a `Group` or single `Player`. `Channel.syncPlayer()` sends only entities visible to that player. Global-only channels stay on a fast path with no extra hot-path cost (#64, closes #58).
 
 ### Changed
 
-- **Channel Frame Batching and No-Op Skip**: Packed reliable channel updates and destroy tombstones into one buffer per frame, split unreliable flushes into chunks capped at 900 bytes, skipped byte-unchanged `entity:set()` writes (including quantized `f16` ties and identical `NaN` bit patterns), avoided idle flush table allocations, and validated multi-record batches atomically in two passes before mutating `clientState` (#61, closes #56).
-- **Channel Wire Header Sequence**: Extended the channel record header from 9 bytes to 11 bytes with a wrapping `u16` per-entity sequence (`channelId u8`, `entityId u32`, `seq u16`, `mask u32`) so clients ignore out-of-order unreliable updates and deltas for unseen entities (#63, closes #57).
-- **Release Workflow Notes**: Restored the `### New Contributors` heading in `.github/workflows/release.yml` when GitHub generated notes contain new contributors.
+- **Channel frame batching and no-op skips.** Reliable channel updates and tombstones now pack into one buffer per frame, and unreliable flushes split at 900 bytes. `entity:set()` skips writes whose encoded bytes do not change, idle flushes allocate no tables, and the client validates full batches before mutating `clientState` (#61, closes #56).
+- **Channel wire header sequence.** Extended the channel header from 9 bytes to 11 bytes by adding a wrapping `u16` per-entity sequence (`channelId u8`, `entityId u32`, `seq u16`, `mask u32`). Clients drop stale unreliable frames and deltas for unknown entities (#63, closes #57).
+- **Release workflow notes.** Restored the `### New Contributors` heading in `.github/workflows/release.yml` when GitHub release notes include new contributors.
 
 ### Fixed
 
-- **Channel Destroy Replication**: `entity:destroy()` now sends an 11-byte reliable tombstone (`mask == 0`) for synced entities even on unreliable channels, deletes `clientState[entityId]` before notifying `:onRemoved()`, retains bounded tombstone sequences on unreliable channels so late packets cannot resurrect destroyed entities, and ignores dead-handle `:set()` and duplicate `:destroy()` calls (#60, #63, closes #55, #57).
+- **Channel destroy replication.** `entity:destroy()` sends an 11-byte reliable tombstone (`mask == 0`) for synced entities on both reliable and unreliable channels and clears `clientState[entityId]` before calling `:onRemoved()`. Unreliable channels keep bounded tombstone sequences so late packets cannot restore deleted entities, and dead handles ignore `:set()` and duplicate `:destroy()` (#60, #63, closes #55, #57).
 
 ## [0.7.0] - 2026-12-31
 
