@@ -12,6 +12,9 @@ type ListenerSet = {
 type MockChannelTransport = {
 	sendChannel: (reliable: boolean, payload: any) -> (),
 	onChannel: (reliable: boolean, callback: (payload: any) -> ()) -> Connection,
+	sendChannelToClient: ((reliable: boolean, player: any, payload: any) -> ())?,
+	sendChannelReady: (() -> ())?,
+	onChannelReady: ((callback: (player: any) -> ()) -> Connection)?,
 }
 
 type ClientState = {
@@ -72,6 +75,7 @@ function MockTransport.new(): MockNetwork
 		reliable = {},
 		unreliable = {},
 	}
+	local channelReadyListeners: { Listener } = {}
 	local clients: { [any]: ClientState } = {}
 	local stats: Stats = {
 		targetedSends = 0,
@@ -122,6 +126,21 @@ function MockTransport.new(): MockNetwork
 					onChannel = function()
 						error("server transport cannot listen as a client", 2)
 					end,
+					sendChannelToClient = function(reliable, player, payload)
+						local client = clients[player]
+						assert(client and client.connected, "unknown mock player")
+						stats.targetedSends += 1
+						if typeof(payload) == "buffer" then
+							stats.bytesSent += buffer.len(payload)
+						end
+						emit(listenersFor(client.channel, reliable), payload)
+					end,
+					sendChannelReady = function()
+						error("server transport cannot send client-ready", 2)
+					end,
+					onChannelReady = function(callback)
+						return connect(channelReadyListeners, callback)
+					end,
 				}
 			end,
 		}
@@ -171,6 +190,17 @@ function MockTransport.new(): MockNetwork
 					onChannel = function(reliable, callback)
 						assert(client.connected, "mock player is disconnected")
 						return connect(listenersFor(client.channel, reliable), callback)
+					end,
+					sendChannelToClient = function()
+						error("client transport cannot send to a client", 2)
+					end,
+					sendChannelReady = function()
+						assert(client.connected, "mock player is disconnected")
+						stats.clientToServerSends += 1
+						emit(channelReadyListeners, player)
+					end,
+					onChannelReady = function()
+						error("client transport cannot listen for client-ready", 2)
 					end,
 				}
 			end,

@@ -92,13 +92,22 @@ ClientHealth:subscribe(function(entityId: number, state: { [string]: any })
 	table.insert(updates, { entityId = entityId, state = state })
 end)
 
--- Server-shaped channel frame: id u8, entityId u32, mask u32, state bytes.
-local function frame(entityId: number, mask: number, hp: number): buffer
-	local b = buffer.create(10)
+-- Server-shaped 11-byte channel frame: id u8, entityId u32, seq u16, mask u32, state bytes.
+local autoSeq: { [string]: number } = {}
+local function nextAutoSeq(channelId: number, entityId: number): number
+	local key = `{channelId}:{entityId}`
+	local seq = bit32.band((autoSeq[key] or 0) + 1, 0xFFFF)
+	autoSeq[key] = seq
+	return seq
+end
+
+local function frame(entityId: number, mask: number, hp: number, explicitSeq: number?): buffer
+	local b = buffer.create(12)
 	buffer.writeu8(b, 0, 1)
 	buffer.writeu32(b, 1, entityId)
-	buffer.writeu32(b, 5, mask)
-	buffer.writeu8(b, 9, hp)
+	buffer.writeu16(b, 5, explicitSeq or nextAutoSeq(1, entityId))
+	buffer.writeu32(b, 7, mask)
+	buffer.writeu8(b, 11, hp)
 	return b
 end
 
@@ -120,21 +129,23 @@ assert(#updates == 2, "a non-buffer payload reached the subscriber")
 serverSend(
 	true,
 	(function()
-		local b = buffer.create(10)
+		local b = buffer.create(12)
 		buffer.writeu8(b, 0, 99)
 		buffer.writeu32(b, 1, 42)
-		buffer.writeu32(b, 5, 0xFFFFFFFF)
-		buffer.writeu8(b, 9, 10)
+		buffer.writeu16(b, 5, 1)
+		buffer.writeu32(b, 7, 0xFFFFFFFF)
+		buffer.writeu8(b, 11, 10)
 		return b
 	end)()
 )
 assert(#updates == 2, "an unknown channel id reached the subscriber")
 
-local function destroyFrame(channelId: number, entityId: number, totalLen: number?): buffer
-	local b = buffer.create(totalLen or 9)
+local function destroyFrame(channelId: number, entityId: number, totalLen: number?, explicitSeq: number?): buffer
+	local b = buffer.create(totalLen or 11)
 	buffer.writeu8(b, 0, channelId)
 	buffer.writeu32(b, 1, entityId)
-	buffer.writeu32(b, 5, 0)
+	buffer.writeu16(b, 5, explicitSeq or nextAutoSeq(channelId, entityId))
+	buffer.writeu32(b, 7, 0)
 	return b
 end
 
@@ -148,14 +159,14 @@ remConn1 = ClientHealth:onRemoved(function(entityId: number)
 	remConn1:Disconnect()
 end)
 
--- malformed mask == 0 frames (len ~= 9) get dropped
-serverSend(true, destroyFrame(1, 42, 10))
-serverSend(true, buffer.create(8))
+-- malformed mask == 0 frames (len ~= 11) get dropped
+serverSend(true, destroyFrame(1, 42, 12))
+serverSend(true, buffer.create(10))
 assert(clientDef.clientState[42] ~= nil, "malformed destroy cleared live clientState")
 assert(#removedIds == 0, "malformed destroy triggered onRemoved")
 assert(#updates == 2, "malformed destroy triggered subscribe")
 
--- valid 9-byte tombstone clears clientState and notifies onRemoved once
+-- valid 11-byte tombstone clears clientState and notifies onRemoved once
 serverSend(true, destroyFrame(1, 42))
 assert(clientDef.clientState[42] == nil, "valid destroy did not free clientState")
 assert(#removedIds == 1 and removedIds[1] == 42, "valid destroy did not notify onRemoved")
@@ -311,12 +322,13 @@ local uRem = ClientUnrel:onRemoved(function(id: number)
 	table.insert(unrelRemoved, id)
 end)
 
-local function frameCh2(entityId: number, mask: number, val: number): buffer
-	local b = buffer.create(10)
+local function frameCh2(entityId: number, mask: number, val: number, explicitSeq: number?): buffer
+	local b = buffer.create(12)
 	buffer.writeu8(b, 0, 2)
 	buffer.writeu32(b, 1, entityId)
-	buffer.writeu32(b, 5, mask)
-	buffer.writeu8(b, 9, val)
+	buffer.writeu16(b, 5, explicitSeq or nextAutoSeq(2, entityId))
+	buffer.writeu32(b, 7, mask)
+	buffer.writeu8(b, 11, val)
 	return b
 end
 
@@ -336,12 +348,13 @@ assert(#unrelRemoved == 1 and unrelRemoved[1] == 800, "cross-ch2 destroy did not
 assert(unrelDef.clientState[800] == nil, "cross-ch2 destroy left clientState behind")
 assert(batchUpdates[#batchUpdates].entityId == 701 and batchUpdates[#batchUpdates].hp == 22, "cross-ch1 delta mismatch")
 
--- exact 9-byte bad-mask record (0 payload bytes, invalid bit 0x2) rejects batch atomically
+-- exact 11-byte bad-mask record (0 payload bytes, invalid bit 0x2) rejects batch atomically
 local function badMaskRecord(channelId: number, entityId: number, mask: number): buffer
-	local b = buffer.create(9)
+	local b = buffer.create(11)
 	buffer.writeu8(b, 0, channelId)
 	buffer.writeu32(b, 1, entityId)
-	buffer.writeu32(b, 5, mask)
+	buffer.writeu16(b, 5, 1)
+	buffer.writeu32(b, 7, mask)
 	return b
 end
 
@@ -364,10 +377,104 @@ serverSend(
 		badMaskRecord(2, 801, 2),
 	})
 )
-assert(#batchUpdates == beforeCh1Updates and #batchRemoved == beforeCh1Removed, "9-byte bad-mask fired ch1 callbacks")
-assert(#unrelUpdates == beforeCh2Updates and #unrelRemoved == beforeCh2Removed, "9-byte bad-mask fired ch2 callbacks")
-assert(buffer.readu8(clientDef.clientState[701], 0) == 22, "9-byte bad-mask mutated ch1 clientState")
-assert(unrelDef.clientState[801] == nil, "9-byte bad-mask mutated ch2 clientState")
+assert(#batchUpdates == beforeCh1Updates and #batchRemoved == beforeCh1Removed, "11-byte bad-mask fired ch1 callbacks")
+assert(#unrelUpdates == beforeCh2Updates and #unrelRemoved == beforeCh2Removed, "11-byte bad-mask fired ch2 callbacks")
+assert(buffer.readu8(clientDef.clientState[701], 0) == 22, "11-byte bad-mask mutated ch1 clientState")
+assert(unrelDef.clientState[801] == nil, "11-byte bad-mask mutated ch2 clientState")
+
+-- #57: delta before first keyframe is skipped per-record without allocating zeroed state
+local beforeUnseenUpdates = #unrelUpdates
+serverSend(
+	false,
+	concatBuffers({
+		frameCh2(900, 1, 77, 5), -- delta for unseen entity 900 -> skip
+		frameCh2(901, 0xFFFFFFFF, 44, 1), -- valid keyframe in same batch -> apply
+	})
+)
+assert(unrelDef.clientState[900] == nil, "delta before keyframe allocated zeroed clientState")
+assert(
+	unrelDef.clientState[901] ~= nil and buffer.readu8(unrelDef.clientState[901], 0) == 44,
+	"skipping unseen delta dropped sibling keyframe in same batch"
+)
+assert(
+	#unrelUpdates == beforeUnseenUpdates + 1 and unrelUpdates[#unrelUpdates].entityId == 901,
+	"delta before keyframe fired subscribe"
+)
+
+-- #57: duplicate and older u16 unreliable updates are dropped
+local beforeOrderUpdates = #unrelUpdates
+serverSend(false, frameCh2(901, 1, 50, 3)) -- newer: apply
+serverSend(false, frameCh2(901, 1, 11, 3)) -- duplicate: drop
+serverSend(false, frameCh2(901, 1, 12, 2)) -- older: drop
+assert(buffer.readu8(unrelDef.clientState[901], 0) == 50, "stale or duplicate unreliable delta overwrote newer state")
+assert(#unrelUpdates == beforeOrderUpdates + 1, "stale or duplicate unreliable delta fired subscribe")
+
+-- #57: u16 wrap-around ordering (65535 -> 0 -> 1, and 65530 -> 5)
+serverSend(false, frameCh2(902, 0xFFFFFFFF, 10, 65535))
+serverSend(false, frameCh2(902, 1, 20, 0))
+serverSend(false, frameCh2(902, 1, 30, 1))
+serverSend(false, frameCh2(902, 1, 99, 65535)) -- older across wrap: drop
+serverSend(false, frameCh2(902, 1, 98, 65534)) -- older across wrap: drop
+assert(buffer.readu8(unrelDef.clientState[902], 0) == 30, "u16 wrap-around 65535->0->1 failed")
+
+serverSend(false, frameCh2(903, 0xFFFFFFFF, 10, 65530))
+serverSend(false, frameCh2(903, 1, 40, 5))
+serverSend(false, frameCh2(903, 1, 97, 65529)) -- older across wrap: drop
+assert(buffer.readu8(unrelDef.clientState[903], 0) == 40, "u16 wrap-around 65530->5 failed")
+
+-- #57: stale unreliable keyframe/delta after reliable destroy tombstone cannot resurrect entity
+local beforeGhostSubs = #unrelUpdates
+local beforeGhostRems = #unrelRemoved
+serverSend(true, destroyFrame(2, 901, 11, 4)) -- reliable tombstone seq 4 > last seq 3
+assert(unrelDef.clientState[901] == nil, "tombstone did not clear entity 901")
+assert(#unrelRemoved == beforeGhostRems + 1, "tombstone did not fire onRemoved for 901")
+
+serverSend(false, frameCh2(901, 0xFFFFFFFF, 88, 3)) -- delayed keyframe seq 3 -> drop
+serverSend(false, frameCh2(901, 1, 89, 2)) -- delayed delta seq 2 -> drop
+assert(unrelDef.clientState[901] == nil, "stale unreliable packet resurrected destroyed entity 901")
+assert(#unrelUpdates == beforeGhostSubs, "stale unreliable packet after destroy fired subscribe")
+
+-- #57: tombstone arriving before delayed unreliable keyframe suppresses resurrection with 0 onRemoved
+beforeGhostSubs = #unrelUpdates
+beforeGhostRems = #unrelRemoved
+serverSend(true, destroyFrame(2, 904, 11, 5))
+serverSend(false, frameCh2(904, 0xFFFFFFFF, 66, 4)) -- delayed keyframe seq 4 -> drop
+assert(unrelDef.clientState[904] == nil, "delayed keyframe resurrected entity 904 after early tombstone")
+assert(#unrelUpdates == beforeGhostSubs, "suppressed keyframe fired subscribe")
+assert(#unrelRemoved == beforeGhostRems, "tombstone for unseen entity fired onRemoved")
+
+-- Blocker #3 regression: duplicate entityId in clientTombRing (512 slots) must not evict newer tombstone seq
+do
+	serverSend(false, frameCh2(1, 0xFFFFFFFF, 10, 1))
+	serverSend(true, destroyFrame(2, 1, 11, 2)) -- slot 1
+	local staleKf = frameCh2(1, 0xFFFFFFFF, 30, 3)
+	serverSend(false, staleKf)
+	for id = 2000, 2509 do
+		serverSend(true, destroyFrame(2, id, 11, 1)) -- fills slots 2..511
+	end
+	serverSend(true, destroyFrame(2, 1, 11, 4)) -- moves slot of entity 1 to 512
+	serverSend(true, destroyFrame(2, 2510, 11, 1)) -- wraps to slot 1, must NOT evict entity 1 (slot 512)
+	local subsBefore = #unrelUpdates
+	serverSend(false, staleKf)
+	assert(unrelDef.clientState[1] == nil, "duplicate ring entry evicted clientSeq[1] and resurrected ghost")
+	assert(#unrelUpdates == subsBefore, "delayed keyframe after ring wrap fired subscribe")
+end
+
+-- Major #4 regression: separate per-channel snapshot buffers let valid ch1 hydrate even when ch99 is unknown
+do
+	local unknownSnap = buffer.create(12)
+	buffer.writeu8(unknownSnap, 0, 99)
+	buffer.writeu32(unknownSnap, 1, 1)
+	buffer.writeu16(unknownSnap, 5, 1)
+	buffer.writeu32(unknownSnap, 7, 0xFFFFFFFF)
+	buffer.writeu8(unknownSnap, 11, 5)
+	serverSend(true, frame(950, 0xFFFFFFFF, 61, 1))
+	serverSend(true, unknownSnap)
+	assert(
+		clientDef.clientState[950] ~= nil and buffer.readu8(clientDef.clientState[950], 0) == 61,
+		"unknown channel snapshot prevented valid channel 1 hydration"
+	)
+end
 
 uSub:Disconnect()
 uRem:Disconnect()
