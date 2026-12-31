@@ -9,6 +9,7 @@ local Types = require(script.Parent.Parent.Types)
 
 local IS_SERVER = RunService:IsServer()
 local FULL_MASK: number = 0xFFFFFFFF
+local DESTROY_MASK: number = 0
 
 export type ChannelConfig = {
 	name: string,
@@ -34,12 +35,13 @@ export type ChannelTransport = {
 }
 
 type ChannelSubscriber = (entityId: number, state: { [string]: any }) -> ()
+type ChannelRemovalSubscriber = (entityId: number) -> ()
 
 export type Channel = {
-	-- Only one side exists at runtime: `create` on the server, `subscribe` on
-	-- the client. Both are optional so neither side claims a method it lacks.
+	-- create only lives on server; subscribe and onRemoved only live on client
 	create: ((self: Channel, entityId: number, initialData: { [string]: any }?) -> Entity)?,
 	subscribe: ((self: Channel, callback: ChannelSubscriber) -> Connection)?,
+	onRemoved: ((self: Channel, callback: ChannelRemovalSubscriber) -> Connection)?,
 }
 
 type EntityData = {
@@ -47,6 +49,7 @@ type EntityData = {
 	stateBuffer: buffer,
 	dirtyMask: number,
 	alive: boolean,
+	synced: boolean,
 }
 
 type ChannelDef = {
@@ -56,12 +59,16 @@ type ChannelDef = {
 	unreliable: boolean,
 	resyncInterval: number,
 	entities: { [number]: EntityData },
+	pendingDestroys: { [number]: boolean },
 	lastResync: number,
 	subscribers: { ChannelSubscriber },
 	dispatchDepth: number?,
 	pendingCleanup: boolean?,
+	removalSubscribers: { ChannelRemovalSubscriber },
+	removalDispatchState: CoreConnection.DispatchState,
 	clientState: { [number]: buffer },
 	errorPrefix: string,
+	removalErrorPrefix: string,
 }
 
 local channelRegistry: { [number]: ChannelDef } = {}
@@ -89,10 +96,14 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 		unreliable = if config.unreliable ~= nil then config.unreliable else true,
 		resyncInterval = config.resyncInterval or 5,
 		entities = {},
+		pendingDestroys = {},
 		lastResync = 0,
 		subscribers = {},
+		removalSubscribers = {},
+		removalDispatchState = {},
 		clientState = {},
 		errorPrefix = `[Satset] Channel '{config.name}' subscriber error: `,
+		removalErrorPrefix = `[Satset] Channel '{config.name}' removal subscriber error: `,
 	}
 
 	channelRegistry[id] = def
@@ -102,6 +113,16 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 
 	if IS_SERVER then
 		function self:create(entityId: number, initialData: { [string]: any }?): Entity
+			local previous = def.entities[entityId]
+			local hadSynced = def.pendingDestroys[entityId] == true
+			if previous then
+				if previous.synced then
+					hadSynced = true
+				end
+				previous.alive = false
+			end
+			def.pendingDestroys[entityId] = nil
+
 			local stateSize = compiled.fixedSize :: number
 			local stateBuffer = buffer.create(stateSize)
 
@@ -110,6 +131,7 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 				stateBuffer = stateBuffer,
 				dirtyMask = FULL_MASK, -- first flush must be a keyframe
 				alive = true,
+				synced = hadSynced,
 			}
 
 			if initialData then
@@ -126,6 +148,10 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 			local entity = {}
 
 			function entity:set(fieldName: string, value: any)
+				if not entityData.alive then
+					return
+				end
+
 				local fieldDef = compiled.fieldsByName[fieldName]
 				if not fieldDef then
 					return
@@ -153,8 +179,17 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 			end
 
 			function entity:destroy()
+				if not entityData.alive then
+					return
+				end
+
 				entityData.alive = false
-				def.entities[entityId] = nil
+				if def.entities[entityId] == entityData then
+					def.entities[entityId] = nil
+					if entityData.synced then
+						def.pendingDestroys[entityId] = true
+					end
+				end
 			end
 
 			return entity :: any
@@ -163,6 +198,11 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 		function self:subscribe(callback: (entityId: number, state: { [string]: any }) -> ()): Connection
 			table.insert(def.subscribers, callback)
 			return CoreConnection.create(def.subscribers, callback, def)
+		end
+
+		function self:onRemoved(callback: ChannelRemovalSubscriber): Connection
+			table.insert(def.removalSubscribers, callback)
+			return CoreConnection.create(def.removalSubscribers, callback, def.removalDispatchState)
 		end
 	end
 
@@ -214,6 +254,14 @@ local function encodeKeyframe(def: ChannelDef, entityData: EntityData): buffer
 	return b
 end
 
+local function encodeDestroy(def: ChannelDef, entityId: number): buffer
+	local b = buffer.create(9)
+	buffer.writeu8(b, 0, def.id)
+	buffer.writeu32(b, 1, entityId)
+	buffer.writeu32(b, 5, DESTROY_MASK)
+	return b
+end
+
 function Channel._applyUpdate(b: buffer)
 	local bufLen = buffer.len(b)
 	if bufLen < 9 then
@@ -226,6 +274,24 @@ function Channel._applyUpdate(b: buffer)
 
 	local def = channelRegistry[channelId]
 	if not def then
+		return
+	end
+
+	if mask == DESTROY_MASK then
+		if bufLen ~= 9 then
+			return
+		end
+		if def.clientState[entityId] ~= nil then
+			def.clientState[entityId] = nil
+			if #def.removalSubscribers > 0 then
+				CoreConnection.dispatch(
+					def.removalSubscribers,
+					def.removalDispatchState,
+					def.removalErrorPrefix,
+					entityId
+				)
+			end
+		end
 		return
 	end
 
@@ -269,6 +335,11 @@ function Channel._flush(): { buffer }
 	local now = os.clock()
 
 	for _, def in channelRegistry do
+		for entityId in def.pendingDestroys do
+			table.insert(results, encodeDestroy(def, entityId))
+		end
+		table.clear(def.pendingDestroys)
+
 		local isResyncFrame = (now - def.lastResync) >= def.resyncInterval
 
 		for _, entityData in def.entities do
@@ -279,10 +350,12 @@ function Channel._flush(): { buffer }
 			if isResyncFrame then
 				table.insert(results, encodeKeyframe(def, entityData))
 				entityData.dirtyMask = 0
+				entityData.synced = true
 			else
 				local delta = encodeDelta(def, entityData)
 				if delta then
 					table.insert(results, delta)
+					entityData.synced = true
 				end
 			end
 		end
@@ -324,7 +397,9 @@ local function flushMountedChannels()
 	for _, payload in Channel._flush() do
 		local def = channelRegistry[buffer.readu8(payload, 0)]
 		if def then
-			send(def.unreliable ~= true, payload)
+			-- tombstones always take the reliable lane so destroyed client buffers dont stick around
+			local isDestroy = buffer.len(payload) == 9 and buffer.readu32(payload, 5) == DESTROY_MASK
+			send(isDestroy or def.unreliable ~= true, payload)
 		end
 	end
 end
