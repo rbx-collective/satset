@@ -10,9 +10,9 @@ Reliable traffic is committed at the frame flush by default. Direct reliable bat
 
 - runs of repeated same-packet messages share one packet id and one run count;
 - same-size batches are compared with the previous batch for that peer;
-- general payloads use XOR delta bytes;
-- text payloads stay raw when XOR does not produce enough zero bytes;
-- runs over one uniform-width schema can transpose their delta bytes when zero bytes dominate.
+- general payloads use modular byte subtraction (`SUB`) and transpose uniform-width runs when bytes change;
+- bitpacked payloads stay on XOR and transpose when zero bytes dominate;
+- text payloads use XOR when nearly identical, transposed byte subtraction when adjacent rows share repeating byte deltas, and stay raw otherwise.
 
 Unreliable batches still split at 900 bytes by default. Fixed-size packet schemas omit per-message payload-size headers.
 

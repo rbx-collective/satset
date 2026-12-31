@@ -58,7 +58,7 @@ sequenceDiagram
 
     BT->>BT: commitStream(queue)
     BT->>BT: compact repeated packet-id message runs
-    BT->>BT: choose raw, XOR, or transposed same-size delta
+    BT->>BT: choose raw, XOR, byte-sub, or transposed delta
     Note right of BT: Wire: [u16 count+flags][message...] or [run marker, id, count, messages...]
     BT->>BR: sendToServer(true, batchBuffer)
     BR->>RE: FireServer(batchBuffer)
@@ -98,12 +98,13 @@ history and unreliable sequence tracking separate for every player.
 
 ### Wire Format (Reliable Batch)
 
-The reliable batch header stores a 13-bit message or run count plus three flags in the high bits:
+The reliable batch header stores a 12-bit message or run count plus four flags in the high bits:
 
+- `0x1000`. Delta bytes use modular byte subtraction (`(cur - prev) & 0xFF`) instead of XOR.
 - `0x2000`. The run's delta bytes are transposed, and the run bytes carry the shape.
 - `0x4000`. The batch is tracked for reliable delta state.
-- `0x8000`. The payload after the header is XOR delta data.
-- `0x1FFF`. Count mask.
+- `0x8000`. The payload after the header is delta data.
+- `0x0FFF`. Count mask (4,095 top-level items per batch; the 5-byte long run wire header supports up to 65,535 messages, while the sender splits streams at 4,095 queued messages before compaction).
 
 ```luau
 [u16 packetCountAndFlags]
@@ -126,13 +127,7 @@ Longer runs use a five-byte header:
 
 Packet id `0` is reserved internally. When `debugGcEnabled` is off, `Packet._dispatchRun` handles both fixed-size and variable-size runs and returns `(nextCursor, decodedBytes)` to the batcher.
 
-Direct same-size batches keep per-peer history. General payloads use XOR.
-Text payloads stay raw when their XOR result does not contain enough zero
-bytes. A single-run batch that packs one uniform-width schema can transpose its
-delta bytes when total batch zero bytes reach at least 25% of the transposed
-region.
-Broadcast reliable batches stay raw because they do not have one receiver
-history.
+Direct same-size batches keep per-peer history. General payloads use modular byte subtraction and transpose single-run uniform-width batches (`>= 16` rows, `>= 512` bytes, width `>= 2`) whenever the batch changed. Bitpacked payloads stay on XOR so single-bit flips do not borrow across adjacent bits, transposing when zero bytes reach at least 25% of the transposed region. Text payloads use XOR at `>= 97.5%` zero bytes, use transposed byte subtraction when uniform-width runs (`>= 16` rows, `>= 512` bytes, width `>= 4`) show repeated vertical byte deltas across adjacent rows, and stay raw otherwise. Broadcast reliable batches stay raw because they do not have one receiver history.
 
 ### Wire Format (Unreliable Batch)
 

@@ -36,9 +36,9 @@ State sync is an explicit, bitmask-tracked process.
 
 Reliable packet batches are allowed to change shape before they hit `RemoteEvent`.
 
-Repeated packet ids can become a grouped run. Direct reliable batches with the same byte length are compared with the previous batch for that peer. General payloads use XOR. Text payloads can stay raw when XOR does not produce enough zero bytes. A run over one uniform-width schema can transpose its delta bytes when zero bytes dominate. Broadcast reliable traffic stays raw because there is no single receiver state to track.
+Repeated packet ids can become a grouped run. Direct reliable batches with the same byte length are compared with the previous batch for that peer. General payloads use modular byte subtraction and transpose uniform-width runs (`>= 16` rows, `>= 512` bytes, width `>= 2`) when bytes changed. Bitpacked payloads stay on XOR and transpose when zero bytes dominate. Text payloads use XOR when nearly identical, use transposed byte subtraction when vertical byte deltas repeat across adjacent rows, and stay raw otherwise. Broadcast reliable traffic stays raw because there is no single receiver state to track.
 
-Keep the header flags explicit. The high bits of the reliable header carry tracking, delta, and transpose state; the low 13 bits remain the item count.
+Keep the header flags explicit. The high 4 bits of the reliable header carry tracking, delta, transpose, and subtraction state; the low 12 bits remain the item count.
 
 ## Defensive Buffer Reads
 
