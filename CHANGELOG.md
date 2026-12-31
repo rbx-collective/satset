@@ -4,14 +4,31 @@ All notable changes to Satset will be documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned per [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0-rc.1] - 2026-12-31
+
+This release candidate ships the Channel state replication pass for 0.8.0, covering destroy tombstones, per-frame batching, late-join hydration, sequence ordering, and visibility scoping. Packet wire bytes and hot paths are unchanged from 0.7.0. Treat this as a pre-release while Channel benchmarks (#59) and broader Studio testing run.
+
+### Added
+
+- **Channel Removal Hook**: Added `Channel:onRemoved(callback)` on the client with isolated disconnect cleanup and `pcall` error handling (#60, closes #55).
+- **Late-Join Hydration**: Added `Channel.syncPlayer(player)`, `Channel.requestSync()`, `Channel.removePlayer(player)`, and optional `sendChannelToClient`, `sendChannelReady`, and `onChannelReady` hooks on `ChannelTransport` and `Bridge.channelTransport()`. Clients request a full snapshot on join over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
+- **Channel Visibility Scoping**: Added `ChannelConfig.group`, optional `target` on `channel:create()`, and `entity:setAudience(target?)` to scope channel entities to a `Group` or single `Player`. `Channel.syncPlayer()` filters late-join snapshots to entities visible to that player, and global-only channels run a dedicated fast path with no hot-path overhead (#64, closes #58).
+
+### Changed
+
+- **Channel Frame Batching and No-Op Skip**: Packed reliable channel updates and destroy tombstones into one buffer per frame, split unreliable flushes into chunks capped at 900 bytes, skipped byte-unchanged `entity:set()` writes (including quantized `f16` ties and identical `NaN` bit patterns), avoided idle flush table allocations, and validated multi-record batches atomically in two passes before mutating `clientState` (#61, closes #56).
+- **Channel Wire Header Sequence**: Extended the channel record header from 9 bytes to 11 bytes with a wrapping `u16` per-entity sequence (`channelId u8`, `entityId u32`, `seq u16`, `mask u32`) so clients ignore out-of-order unreliable updates and deltas for unseen entities (#63, closes #57).
+- **Release Workflow Notes**: Restored the `### New Contributors` heading in `.github/workflows/release.yml` when GitHub generated notes contain new contributors.
+
+### Fixed
+
+- **Channel Destroy Replication**: `entity:destroy()` now sends an 11-byte reliable tombstone (`mask == 0`) for synced entities even on unreliable channels, deletes `clientState[entityId]` before notifying `:onRemoved()`, retains bounded tombstone sequences on unreliable channels so late packets cannot resurrect destroyed entities, and ignores dead-handle `:set()` and duplicate `:destroy()` calls (#60, #63, closes #55, #57).
+
 ## [0.7.0] - 2026-12-31
 
 > **Satset 0.7.0 is here 🥳 ringing in 2027 with faster hot paths. 2027 resolution: drop frame times, never drop frames, and leave 64 KB ghost streams back in 2026 🎆🎉**
 
-This release focuses on hot-path CPU speedups across serialization, batching,
-and dispatch, adds runtime-agnostic transport injection for both packets and
-channels, fixes a per-player stream leak in `fireClient`, and standardizes API
-terminology. Wire format remains bit-identical to `0.6.0`.
+This release focuses on hot-path CPU speedups across serialization, batching, and dispatch, adds runtime-agnostic transport injection for both packets and channels, fixes a per-player stream leak in `fireClient`, and standardizes API terminology. Wire format remains bit-identical to `0.6.0`.
 
 ### Added
 
