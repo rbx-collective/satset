@@ -1,3 +1,5 @@
+--!native
+--!optimize 2
 -- This file is part of the Satset networking library and is licensed under MIT License; see LICENSE.txt for details
 -- Channel state sync with dirty bitmask tracking.
 
@@ -10,6 +12,9 @@ local Types = require(script.Parent.Parent.Types)
 local IS_SERVER = RunService:IsServer()
 local FULL_MASK: number = 0xFFFFFFFF
 local DESTROY_MASK: number = 0
+local HEADER_SIZE = 9
+local UNRELIABLE_MTU = 900
+local INITIAL_STAGING_SIZE = 1024
 
 export type ChannelConfig = {
 	name: string,
@@ -56,6 +61,8 @@ type ChannelDef = {
 	id: number,
 	name: string,
 	compiled: SchemaCompiler.CompiledSchema,
+	validFieldMask: number,
+	fieldBits: { number },
 	unreliable: boolean,
 	resyncInterval: number,
 	entities: { [number]: EntityData },
@@ -71,9 +78,78 @@ type ChannelDef = {
 	removalErrorPrefix: string,
 }
 
+type Staging = {
+	buf: buffer,
+	cursor: number,
+	cap: number,
+}
+
 local channelRegistry: { [number]: ChannelDef } = {}
 local channelsByName: { [string]: ChannelDef } = {}
 local nextChannelId = 1
+local channelCount = 0
+local fieldScratchCap = 64
+local fieldScratch = buffer.create(fieldScratchCap)
+local reliableStaging: Staging = { buf = buffer.create(INITIAL_STAGING_SIZE), cursor = 0, cap = INITIAL_STAGING_SIZE }
+local unreliableStaging: Staging = { buf = buffer.create(INITIAL_STAGING_SIZE), cursor = 0, cap = INITIAL_STAGING_SIZE }
+
+local function ensureScratch(size: number)
+	if size <= fieldScratchCap then
+		return
+	end
+	local cap = fieldScratchCap
+	while cap < size do
+		cap *= 2
+	end
+	fieldScratchCap = cap
+	fieldScratch = buffer.create(cap)
+end
+
+-- compare encoded bytes for larger custom fields so f16/NaN bit patterns stay exact
+local function bytesEqual(a: buffer, aOffset: number, b: buffer, bOffset: number, size: number): boolean
+	local i = 0
+	while i + 4 <= size do
+		if buffer.readu32(a, aOffset + i) ~= buffer.readu32(b, bOffset + i) then
+			return false
+		end
+		i += 4
+	end
+	while i < size do
+		if buffer.readu8(a, aOffset + i) ~= buffer.readu8(b, bOffset + i) then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+local function ensureCapacity(staging: Staging, needed: number)
+	local cap = staging.cap
+	if needed <= cap then
+		return
+	end
+	while cap < needed do
+		cap *= 2
+	end
+	local newBuf = buffer.create(cap)
+	if staging.cursor > 0 then
+		buffer.copy(newBuf, 0, staging.buf, 0, staging.cursor)
+	end
+	staging.buf = newBuf
+	staging.cap = cap
+end
+
+local function flushStaging(staging: Staging, emit: (payload: buffer) -> ())
+	local size = staging.cursor
+	if size == 0 then
+		return
+	end
+	local out = buffer.create(size)
+	buffer.copy(out, 0, staging.buf, 0, size)
+	-- clear cursor before calling emit so re-entrant flushes cannot double-send
+	staging.cursor = 0
+	emit(out)
+end
 
 local Channel = {}
 
@@ -89,10 +165,20 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 	local id = nextChannelId
 	nextChannelId += 1
 
+	local fieldBits = table.create(compiled.fieldCount)
+	local validFieldMask = 0
+	for i, field in compiled.fields do
+		local bit = bit32.lshift(1, field.index)
+		fieldBits[i] = bit
+		validFieldMask = bit32.bor(validFieldMask, bit)
+	end
+
 	local def: ChannelDef = {
 		id = id,
 		name = config.name,
 		compiled = compiled,
+		validFieldMask = validFieldMask,
+		fieldBits = fieldBits,
 		unreliable = if config.unreliable ~= nil then config.unreliable else true,
 		resyncInterval = config.resyncInterval or 5,
 		entities = {},
@@ -108,6 +194,7 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 
 	channelRegistry[id] = def
 	channelsByName[config.name] = def
+	channelCount += 1
 
 	local self = {}
 
@@ -157,9 +244,62 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 					return
 				end
 
-				fieldDef.type.write(stateBuffer, fieldDef.offset, value)
+				local fieldBit = bit32.lshift(1, fieldDef.index)
+				local offset = fieldDef.offset
 
-				entityData.dirtyMask = bit32.bor(entityData.dirtyMask, bit32.lshift(1, fieldDef.index))
+				-- already dirty (including FULL_MASK before first flush), so skip byte compare
+				if bit32.band(entityData.dirtyMask, fieldBit) ~= 0 then
+					fieldDef.type.write(stateBuffer, offset, value)
+					return
+				end
+
+				local fieldSize = fieldDef.type.size
+				local unchanged = false
+				if fieldSize == 1 then
+					local p0 = buffer.readu8(stateBuffer, offset)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu8(stateBuffer, offset) == p0
+				elseif fieldSize == 2 then
+					local p0 = buffer.readu16(stateBuffer, offset)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu16(stateBuffer, offset) == p0
+				elseif fieldSize == 4 then
+					local p0 = buffer.readu32(stateBuffer, offset)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu32(stateBuffer, offset) == p0
+				elseif fieldSize == 6 then
+					local p0 = buffer.readu32(stateBuffer, offset)
+					local p1 = buffer.readu16(stateBuffer, offset + 4)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu32(stateBuffer, offset) == p0
+						and buffer.readu16(stateBuffer, offset + 4) == p1
+				elseif fieldSize == 8 then
+					local p0 = buffer.readu32(stateBuffer, offset)
+					local p1 = buffer.readu32(stateBuffer, offset + 4)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu32(stateBuffer, offset) == p0
+						and buffer.readu32(stateBuffer, offset + 4) == p1
+				elseif fieldSize == 12 then
+					local p0 = buffer.readu32(stateBuffer, offset)
+					local p1 = buffer.readu32(stateBuffer, offset + 4)
+					local p2 = buffer.readu32(stateBuffer, offset + 8)
+					fieldDef.type.write(stateBuffer, offset, value)
+					unchanged = buffer.readu32(stateBuffer, offset) == p0
+						and buffer.readu32(stateBuffer, offset + 4) == p1
+						and buffer.readu32(stateBuffer, offset + 8) == p2
+				else
+					ensureScratch(fieldSize)
+					fieldDef.type.write(fieldScratch, 0, value)
+					unchanged = bytesEqual(stateBuffer, offset, fieldScratch, 0, fieldSize)
+					if not unchanged then
+						buffer.copy(stateBuffer, offset, fieldScratch, 0, fieldSize)
+					end
+				end
+
+				if unchanged then
+					return
+				end
+				entityData.dirtyMask = bit32.bor(entityData.dirtyMask, fieldBit)
 			end
 
 			function entity:get(fieldName: string): any
@@ -209,137 +349,216 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 	return self :: Channel
 end
 
-local function encodeDelta(def: ChannelDef, entityData: EntityData): buffer?
-	local mask = entityData.dirtyMask
-	if mask == 0 then
-		return nil
-	end
-
-	local payloadSize = 0
-	for _, field in def.compiled.fields do
-		if bit32.band(mask, bit32.lshift(1, field.index)) ~= 0 then
-			payloadSize += field.type.size
-		end
-	end
-
-	local headerSize = 1 + 4 + 4
-	local b = buffer.create(headerSize + payloadSize)
-
-	buffer.writeu8(b, 0, def.id)
-	buffer.writeu32(b, 1, entityData.id)
-	buffer.writeu32(b, 5, mask)
-
-	local cursor = headerSize
-	for _, field in def.compiled.fields do
-		if bit32.band(mask, bit32.lshift(1, field.index)) ~= 0 then
-			buffer.copy(b, cursor, entityData.stateBuffer, field.offset, field.type.size)
-			cursor += field.type.size
-		end
-	end
-
-	entityData.dirtyMask = 0
-	return b
+local function writeDestroy(def: ChannelDef, entityId: number)
+	local cursor = reliableStaging.cursor
+	ensureCapacity(reliableStaging, cursor + HEADER_SIZE)
+	local b = reliableStaging.buf
+	buffer.writeu8(b, cursor, def.id)
+	buffer.writeu32(b, cursor + 1, entityId)
+	buffer.writeu32(b, cursor + 5, DESTROY_MASK)
+	reliableStaging.cursor = cursor + HEADER_SIZE
 end
 
-local function encodeKeyframe(def: ChannelDef, entityData: EntityData): buffer
+local function writeKeyframe(
+	staging: Staging,
+	isUnreliable: boolean,
+	def: ChannelDef,
+	entityData: EntityData,
+	emitUnreliable: (payload: buffer) -> ()
+)
 	local stateSize = def.compiled.fixedSize :: number
-	local headerSize = 1 + 4 + 4
-	local b = buffer.create(headerSize + stateSize)
+	local recordSize = HEADER_SIZE + stateSize
+	if isUnreliable and staging.cursor > 0 and staging.cursor + recordSize > UNRELIABLE_MTU then
+		flushStaging(staging, emitUnreliable)
+	end
 
-	buffer.writeu8(b, 0, def.id)
-	buffer.writeu32(b, 1, entityData.id)
-	buffer.writeu32(b, 5, FULL_MASK)
-
-	buffer.copy(b, headerSize, entityData.stateBuffer, 0, stateSize)
-	return b
+	local cursor = staging.cursor
+	ensureCapacity(staging, cursor + recordSize)
+	local b = staging.buf
+	buffer.writeu8(b, cursor, def.id)
+	buffer.writeu32(b, cursor + 1, entityData.id)
+	buffer.writeu32(b, cursor + 5, FULL_MASK)
+	buffer.copy(b, cursor + HEADER_SIZE, entityData.stateBuffer, 0, stateSize)
+	staging.cursor = cursor + recordSize
 end
 
-local function encodeDestroy(def: ChannelDef, entityId: number): buffer
-	local b = buffer.create(9)
-	buffer.writeu8(b, 0, def.id)
-	buffer.writeu32(b, 1, entityId)
-	buffer.writeu32(b, 5, DESTROY_MASK)
-	return b
+local function writeDelta(
+	staging: Staging,
+	isUnreliable: boolean,
+	def: ChannelDef,
+	entityData: EntityData,
+	mask: number,
+	emitUnreliable: (payload: buffer) -> ()
+)
+	local fields = def.compiled.fields
+	local fieldBits = def.fieldBits
+	local stateSize = def.compiled.fixedSize :: number
+	local maxRecordSize = HEADER_SIZE + stateSize
+
+	if isUnreliable and staging.cursor > 0 and staging.cursor + maxRecordSize > UNRELIABLE_MTU then
+		local payloadSize = 0
+		if mask == def.validFieldMask then
+			payloadSize = stateSize
+		else
+			for i, field in fields do
+				if bit32.band(mask, fieldBits[i]) ~= 0 then
+					payloadSize += field.type.size
+				end
+			end
+		end
+		if staging.cursor + HEADER_SIZE + payloadSize > UNRELIABLE_MTU then
+			flushStaging(staging, emitUnreliable)
+		end
+	end
+
+	local cursor = staging.cursor
+	ensureCapacity(staging, cursor + maxRecordSize)
+	local b = staging.buf
+	buffer.writeu8(b, cursor, def.id)
+	buffer.writeu32(b, cursor + 1, entityData.id)
+	buffer.writeu32(b, cursor + 5, mask)
+
+	if mask == def.validFieldMask then
+		buffer.copy(b, cursor + HEADER_SIZE, entityData.stateBuffer, 0, stateSize)
+		staging.cursor = cursor + maxRecordSize
+		return
+	end
+
+	local writeOffset = cursor + HEADER_SIZE
+	for i, field in fields do
+		if bit32.band(mask, fieldBits[i]) ~= 0 then
+			local fieldSize = field.type.size
+			buffer.copy(b, writeOffset, entityData.stateBuffer, field.offset, fieldSize)
+			writeOffset += fieldSize
+		end
+	end
+
+	staging.cursor = writeOffset
 end
 
 function Channel._applyUpdate(b: buffer)
 	local bufLen = buffer.len(b)
-	if bufLen < 9 then
+	if bufLen == 0 then
 		return
 	end
 
-	local channelId = buffer.readu8(b, 0)
-	local entityId = buffer.readu32(b, 1)
-	local mask = buffer.readu32(b, 5)
-
-	local def = channelRegistry[channelId]
-	if not def then
-		return
-	end
-
-	if mask == DESTROY_MASK then
-		if bufLen ~= 9 then
+	-- pass 1 validates every record before touching clientState or firing any callback
+	local offset = 0
+	while offset < bufLen do
+		if offset + HEADER_SIZE > bufLen then
 			return
 		end
-		if def.clientState[entityId] ~= nil then
-			def.clientState[entityId] = nil
-			if #def.removalSubscribers > 0 then
-				CoreConnection.dispatch(
-					def.removalSubscribers,
-					def.removalDispatchState,
-					def.removalErrorPrefix,
-					entityId
-				)
+
+		local channelId = buffer.readu8(b, offset)
+		local mask = buffer.readu32(b, offset + 5)
+
+		local def = channelRegistry[channelId]
+		if not def then
+			return
+		end
+
+		if mask == DESTROY_MASK then
+			offset += HEADER_SIZE
+		elseif mask == FULL_MASK then
+			local stateSize = def.compiled.fixedSize :: number
+			if offset + HEADER_SIZE + stateSize > bufLen then
+				return
 			end
+			offset += HEADER_SIZE + stateSize
+		else
+			if bit32.band(mask, def.validFieldMask) ~= mask then
+				return
+			end
+
+			local fieldBits = def.fieldBits
+			local payloadSize = 0
+			for i, field in def.compiled.fields do
+				if bit32.band(mask, fieldBits[i]) ~= 0 then
+					payloadSize += field.type.size
+				end
+			end
+
+			if offset + HEADER_SIZE + payloadSize > bufLen then
+				return
+			end
+			offset += HEADER_SIZE + payloadSize
 		end
-		return
 	end
 
-	local stateSize = def.compiled.fixedSize :: number
-	if not def.clientState[entityId] then
-		def.clientState[entityId] = buffer.create(stateSize)
-	end
-	local clientBuf = def.clientState[entityId]
+	-- pass 2 applies the validated batch
+	offset = 0
+	while offset < bufLen do
+		local channelId = buffer.readu8(b, offset)
+		local entityId = buffer.readu32(b, offset + 1)
+		local mask = buffer.readu32(b, offset + 5)
+		offset += HEADER_SIZE
 
-	local cursor = 9
-	if mask == FULL_MASK then
-		if cursor + stateSize <= bufLen then
-			buffer.copy(clientBuf, 0, b, cursor, stateSize)
+		local def = channelRegistry[channelId] :: ChannelDef
+
+		if mask == DESTROY_MASK then
+			if def.clientState[entityId] ~= nil then
+				def.clientState[entityId] = nil
+				if #def.removalSubscribers > 0 then
+					CoreConnection.dispatch(
+						def.removalSubscribers,
+						def.removalDispatchState,
+						def.removalErrorPrefix,
+						entityId
+					)
+				end
+			end
+			continue
 		end
-	else
-		for _, field in def.compiled.fields do
-			if bit32.band(mask, bit32.lshift(1, field.index)) ~= 0 then
-				if cursor + field.type.size <= bufLen then
-					buffer.copy(clientBuf, field.offset, b, cursor, field.type.size)
-					cursor += field.type.size
+
+		local stateSize = def.compiled.fixedSize :: number
+		local clientBuf = def.clientState[entityId]
+		if not clientBuf then
+			clientBuf = buffer.create(stateSize)
+			def.clientState[entityId] = clientBuf
+		end
+
+		if mask == FULL_MASK then
+			buffer.copy(clientBuf, 0, b, offset, stateSize)
+			offset += stateSize
+		else
+			local fieldBits = def.fieldBits
+			for i, field in def.compiled.fields do
+				if bit32.band(mask, fieldBits[i]) ~= 0 then
+					local fieldSize = field.type.size
+					buffer.copy(clientBuf, field.offset, b, offset, fieldSize)
+					offset += fieldSize
 				end
 			end
 		end
-	end
 
-	if #def.subscribers > 0 then
-		local state = {}
-		for _, field in def.compiled.fields do
-			state[field.name] = field.type.read(clientBuf, field.offset)
+		if #def.subscribers > 0 then
+			local state = {}
+			for _, field in def.compiled.fields do
+				state[field.name] = field.type.read(clientBuf, field.offset)
+			end
+			CoreConnection.dispatch(def.subscribers, def, def.errorPrefix, entityId, state)
 		end
-		CoreConnection.dispatch(def.subscribers, def, def.errorPrefix, entityId, state)
 	end
 end
 
-function Channel._flush(): { buffer }
-	if not IS_SERVER then
-		return {}
+local function flushLanes(emitReliable: (payload: buffer) -> (), emitUnreliable: (payload: buffer) -> ())
+	if not IS_SERVER or channelCount == 0 then
+		return
 	end
 
-	local results: { buffer } = {}
+	reliableStaging.cursor = 0
+	unreliableStaging.cursor = 0
 	local now = os.clock()
 
 	for _, def in channelRegistry do
+		-- tombstones always ride the reliable lane so destroyed client buffers dont linger
 		for entityId in def.pendingDestroys do
-			table.insert(results, encodeDestroy(def, entityId))
+			writeDestroy(def, entityId)
 		end
 		table.clear(def.pendingDestroys)
 
+		local isUnreliable = def.unreliable == true
+		local staging = if isUnreliable then unreliableStaging else reliableStaging
 		local isResyncFrame = (now - def.lastResync) >= def.resyncInterval
 
 		for _, entityData in def.entities do
@@ -347,16 +566,15 @@ function Channel._flush(): { buffer }
 				continue
 			end
 
-			if isResyncFrame then
-				table.insert(results, encodeKeyframe(def, entityData))
+			local mask = entityData.dirtyMask
+			if isResyncFrame or mask == FULL_MASK then
+				writeKeyframe(staging, isUnreliable, def, entityData, emitUnreliable)
 				entityData.dirtyMask = 0
 				entityData.synced = true
-			else
-				local delta = encodeDelta(def, entityData)
-				if delta then
-					table.insert(results, delta)
-					entityData.synced = true
-				end
+			elseif mask ~= 0 then
+				writeDelta(staging, isUnreliable, def, entityData, mask, emitUnreliable)
+				entityData.dirtyMask = 0
+				entityData.synced = true
 			end
 		end
 
@@ -365,6 +583,20 @@ function Channel._flush(): { buffer }
 		end
 	end
 
+	flushStaging(reliableStaging, emitReliable)
+	flushStaging(unreliableStaging, emitUnreliable)
+end
+
+function Channel._flush(): { buffer }
+	if not IS_SERVER or channelCount == 0 then
+		return {}
+	end
+
+	local results: { buffer } = {}
+	local function collect(payload: buffer)
+		table.insert(results, payload)
+	end
+	flushLanes(collect, collect)
 	return results
 end
 
@@ -382,26 +614,31 @@ type MountedState = {
 
 local mountedState: MountedState = {}
 
+local function emitReliableMounted(payload: buffer)
+	local send = mountedState.send
+	if send then
+		send(true, payload)
+	end
+end
+
+local function emitUnreliableMounted(payload: buffer)
+	local send = mountedState.send
+	if send then
+		send(false, payload)
+	end
+end
+
 --[[
-	Flushes mounted channels and hands each payload to the mounted adapter.
+	Flushes mounted channels and hands each batched lane payload to the mounted adapter.
 
 	Runs after the batcher's PostSimulation flush because Channel.mount()
 	connects after Batcher.init().
 ]]
 local function flushMountedChannels()
-	local send = mountedState.send
-	if not send then
+	if not mountedState.send then
 		return
 	end
-
-	for _, payload in Channel._flush() do
-		local def = channelRegistry[buffer.readu8(payload, 0)]
-		if def then
-			-- tombstones always take the reliable lane so destroyed client buffers dont stick around
-			local isDestroy = buffer.len(payload) == 9 and buffer.readu32(payload, 5) == DESTROY_MASK
-			send(isDestroy or def.unreliable ~= true, payload)
-		end
-	end
+	flushLanes(emitReliableMounted, emitUnreliableMounted)
 end
 
 function Channel._isMounted(): boolean
