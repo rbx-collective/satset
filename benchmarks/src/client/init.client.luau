@@ -222,6 +222,7 @@ local function assertSatsetDebugStats(stats: { [string]: number }?, source: stri
 			"deltaStoredBytes",
 			"deltaRawChosen",
 			"deltaXorChosen",
+			"deltaSubChosen",
 			"deltaTransposed",
 			"deltaTransposedBytes",
 		}
@@ -270,6 +271,7 @@ local function buildSatsetWireShape(stats: { [string]: number }, sent: number): 
 		deltaZeroRatio = divideOrZero(stats.deltaZeroBytes, deltaInputBytes),
 		deltaRawChosen = stats.deltaRawChosen,
 		deltaXorChosen = stats.deltaXorChosen,
+		deltaSubChosen = stats.deltaSubChosen,
 		deltaTransposed = stats.deltaTransposed,
 		deltaTransposedBytes = stats.deltaTransposedBytes,
 	}

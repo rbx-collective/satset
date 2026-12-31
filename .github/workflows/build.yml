@@ -58,6 +58,7 @@ jobs:
             tests/listeners.luau \
             tests/schema.luau \
             tests/batcher-delta.luau \
+            tests/batcher-delta-pbt.luau \
             tests/connection.luau \
             tests/channel-server.luau \
             tests/channel-client.luau \

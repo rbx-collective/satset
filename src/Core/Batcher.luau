@@ -27,15 +27,17 @@ local RELIABLE_SHORT_RUN_MAX = 255
 local RELIABLE_HEADER_SIZE = 2
 local RELIABLE_SHORT_GROUP_HEADER_SIZE = 3
 local RELIABLE_LONG_GROUP_HEADER_SIZE = 5
--- One count bit buys a reversible bitpacked layout; 8191 items is still far beyond sane frame work
+-- High header bits select tracking, delta codec (XOR or byte sub), and transpose; 4095 top-level items per batch
 local RELIABLE_DELTA_FLAG = 0x8000
 local RELIABLE_TRACKED_FLAG = 0x4000
 local RELIABLE_TRANSPOSED_FLAG = 0x2000
-local RELIABLE_COUNT_MASK = 0x1FFF
+local RELIABLE_SUB_FLAG = 0x1000
+local RELIABLE_COUNT_MASK = 0x0FFF
 local COMPRESSION_GENERAL = 0
 local COMPRESSION_TEXT = 1
 local COMPRESSION_BITPACKED = 2
 local TEXT_DELTA_MIN_ZERO_RATIO = 0.975
+local TEXT_TRANSPOSE_SAMPLE_BYTES = 4096
 local TRANSPOSE_MIN_ROWS = 16
 local TRANSPOSE_MIN_BYTES = 512
 local TRANSPOSE_MIN_ZERO_RATIO = 0.25
@@ -119,6 +121,7 @@ export type DebugStats = {
 	deltaStoredBytes: number,
 	deltaRawChosen: number,
 	deltaXorChosen: number,
+	deltaSubChosen: number,
 	deltaTransposed: number,
 	deltaTransposedBytes: number,
 }
@@ -209,6 +212,7 @@ local function freshDebugStats(): DebugStats
 		deltaStoredBytes = 0,
 		deltaRawChosen = 0,
 		deltaXorChosen = 0,
+		deltaSubChosen = 0,
 		deltaTransposed = 0,
 		deltaTransposedBytes = 0,
 	}
@@ -410,12 +414,13 @@ local function releaseQueuedBatches(batches: { buffer }?)
 	table.clear(batches)
 end
 
-local function readReliableHeader(b: buffer): (number, boolean, boolean, boolean)
+local function readReliableHeader(b: buffer): (number, boolean, boolean, boolean, boolean)
 	local header = buffer.readu16(b, 0)
 	return bit32.band(header, RELIABLE_COUNT_MASK),
 		bit32.band(header, RELIABLE_TRACKED_FLAG) ~= 0,
 		bit32.band(header, RELIABLE_DELTA_FLAG) ~= 0,
-		bit32.band(header, RELIABLE_TRANSPOSED_FLAG) ~= 0
+		bit32.band(header, RELIABLE_TRANSPOSED_FLAG) ~= 0,
+		bit32.band(header, RELIABLE_SUB_FLAG) ~= 0
 end
 
 local function writeReliableHeader(b: buffer, itemCount: number, flags: number)
@@ -448,43 +453,43 @@ local function storeDeltaOriginal(entry: DeltaEntry?, src: buffer, len: number):
 	}
 end
 
-local function xorBufferInPlace(current: buffer, previous: buffer, len: number)
-	-- header stays raw so the receiver can decide whether XOR is allowed
+local function xorBufferTo(src: buffer, previous: buffer, dst: buffer, len: number)
+	-- header stays raw so the receiver can decide whether delta decode is allowed
 	if len <= RELIABLE_HEADER_SIZE then
 		return
 	end
 
 	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
 	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
-		buffer.writeu32(current, offset, bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset)))
+		buffer.writeu32(dst, offset, bit32.bxor(buffer.readu32(src, offset), buffer.readu32(previous, offset)))
 		buffer.writeu32(
-			current,
+			dst,
 			offset + 4,
-			bit32.bxor(buffer.readu32(current, offset + 4), buffer.readu32(previous, offset + 4))
+			bit32.bxor(buffer.readu32(src, offset + 4), buffer.readu32(previous, offset + 4))
 		)
 		buffer.writeu32(
-			current,
+			dst,
 			offset + 8,
-			bit32.bxor(buffer.readu32(current, offset + 8), buffer.readu32(previous, offset + 8))
+			bit32.bxor(buffer.readu32(src, offset + 8), buffer.readu32(previous, offset + 8))
 		)
 		buffer.writeu32(
-			current,
+			dst,
 			offset + 12,
-			bit32.bxor(buffer.readu32(current, offset + 12), buffer.readu32(previous, offset + 12))
+			bit32.bxor(buffer.readu32(src, offset + 12), buffer.readu32(previous, offset + 12))
 		)
 	end
 
 	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
 	for offset = end16, wordEnd - 4, 4 do
-		buffer.writeu32(current, offset, bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset)))
+		buffer.writeu32(dst, offset, bit32.bxor(buffer.readu32(src, offset), buffer.readu32(previous, offset)))
 	end
 
 	for offset = wordEnd, len - 1 do
-		buffer.writeu8(current, offset, bit32.bxor(buffer.readu8(current, offset), buffer.readu8(previous, offset)))
+		buffer.writeu8(dst, offset, bit32.bxor(buffer.readu8(src, offset), buffer.readu8(previous, offset)))
 	end
 end
 
-local function xorBufferInPlaceCountZeros(current: buffer, previous: buffer, len: number): number
+local function xorBufferToCountZeros(src: buffer, previous: buffer, dst: buffer, len: number): number
 	local zeroBytes = 0
 	if len <= RELIABLE_HEADER_SIZE then
 		return zeroBytes
@@ -492,14 +497,14 @@ local function xorBufferInPlaceCountZeros(current: buffer, previous: buffer, len
 
 	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
 	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
-		local e0 = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
-		local e1 = bit32.bxor(buffer.readu32(current, offset + 4), buffer.readu32(previous, offset + 4))
-		local e2 = bit32.bxor(buffer.readu32(current, offset + 8), buffer.readu32(previous, offset + 8))
-		local e3 = bit32.bxor(buffer.readu32(current, offset + 12), buffer.readu32(previous, offset + 12))
-		buffer.writeu32(current, offset, e0)
-		buffer.writeu32(current, offset + 4, e1)
-		buffer.writeu32(current, offset + 8, e2)
-		buffer.writeu32(current, offset + 12, e3)
+		local e0 = bit32.bxor(buffer.readu32(src, offset), buffer.readu32(previous, offset))
+		local e1 = bit32.bxor(buffer.readu32(src, offset + 4), buffer.readu32(previous, offset + 4))
+		local e2 = bit32.bxor(buffer.readu32(src, offset + 8), buffer.readu32(previous, offset + 8))
+		local e3 = bit32.bxor(buffer.readu32(src, offset + 12), buffer.readu32(previous, offset + 12))
+		buffer.writeu32(dst, offset, e0)
+		buffer.writeu32(dst, offset + 4, e1)
+		buffer.writeu32(dst, offset + 8, e2)
+		buffer.writeu32(dst, offset + 12, e3)
 
 		-- SWAR zero-byte lanes stay strictly below 2^32 to avoid double-to-u32 overflow
 		local z0 = bit32.band(bit32.bnot(bit32.bor(bit32.band(e0, 0x7F7F7F7F) + 0x7F7F7F7F, e0)), 0x80808080)
@@ -513,8 +518,8 @@ local function xorBufferInPlaceCountZeros(current: buffer, previous: buffer, len
 
 	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
 	for offset = end16, wordEnd - 4, 4 do
-		local encoded = bit32.bxor(buffer.readu32(current, offset), buffer.readu32(previous, offset))
-		buffer.writeu32(current, offset, encoded)
+		local encoded = bit32.bxor(buffer.readu32(src, offset), buffer.readu32(previous, offset))
+		buffer.writeu32(dst, offset, encoded)
 		local z = bit32.band(bit32.bnot(bit32.bor(bit32.band(encoded, 0x7F7F7F7F) + 0x7F7F7F7F, encoded)), 0x80808080)
 		local sum = bit32.rshift(z, 7)
 		sum += bit32.rshift(sum, 16)
@@ -522,14 +527,204 @@ local function xorBufferInPlaceCountZeros(current: buffer, previous: buffer, len
 	end
 
 	for offset = wordEnd, len - 1 do
-		local encoded = bit32.bxor(buffer.readu8(current, offset), buffer.readu8(previous, offset))
-		buffer.writeu8(current, offset, encoded)
+		local encoded = bit32.bxor(buffer.readu8(src, offset), buffer.readu8(previous, offset))
+		buffer.writeu8(dst, offset, encoded)
 		if encoded == 0 then
 			zeroBytes += 1
 		end
 	end
 
 	return zeroBytes
+end
+
+local function subBufferTo(src: buffer, previous: buffer, dst: buffer, len: number): boolean
+	if len <= RELIABLE_HEADER_SIZE then
+		return false
+	end
+
+	local anyNonZero = 0
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		local a0, b0 = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		-- SWAR lane sub keeps borrow inside each byte so words stay in [0x01010101, 0xFFFFFFFF]
+		local d0 = bit32.bxor(
+			bit32.bor(a0, 0x80808080) - bit32.band(b0, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a0, b0)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset, d0)
+
+		local a1, b1 = buffer.readu32(src, offset + 4), buffer.readu32(previous, offset + 4)
+		local d1 = bit32.bxor(
+			bit32.bor(a1, 0x80808080) - bit32.band(b1, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a1, b1)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 4, d1)
+
+		local a2, b2 = buffer.readu32(src, offset + 8), buffer.readu32(previous, offset + 8)
+		local d2 = bit32.bxor(
+			bit32.bor(a2, 0x80808080) - bit32.band(b2, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a2, b2)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 8, d2)
+
+		local a3, b3 = buffer.readu32(src, offset + 12), buffer.readu32(previous, offset + 12)
+		local d3 = bit32.bxor(
+			bit32.bor(a3, 0x80808080) - bit32.band(b3, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a3, b3)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 12, d3)
+
+		anyNonZero = bit32.bor(anyNonZero, bit32.bor(bit32.bor(d0, d1), bit32.bor(d2, d3)))
+	end
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
+		local a, b = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		local d = bit32.bxor(
+			bit32.bor(a, 0x80808080) - bit32.band(b, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a, b)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset, d)
+		anyNonZero = bit32.bor(anyNonZero, d)
+	end
+
+	for offset = wordEnd, len - 1 do
+		local d = bit32.band(buffer.readu8(src, offset) - buffer.readu8(previous, offset), 0xFF)
+		buffer.writeu8(dst, offset, d)
+		anyNonZero = bit32.bor(anyNonZero, d)
+	end
+
+	return anyNonZero ~= 0
+end
+
+local function subBufferToCountZeros(src: buffer, previous: buffer, dst: buffer, len: number): number
+	local zeroBytes = 0
+	if len <= RELIABLE_HEADER_SIZE then
+		return zeroBytes
+	end
+
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		local a0, b0 = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		local d0 = bit32.bxor(
+			bit32.bor(a0, 0x80808080) - bit32.band(b0, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a0, b0)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset, d0)
+
+		local a1, b1 = buffer.readu32(src, offset + 4), buffer.readu32(previous, offset + 4)
+		local d1 = bit32.bxor(
+			bit32.bor(a1, 0x80808080) - bit32.band(b1, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a1, b1)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 4, d1)
+
+		local a2, b2 = buffer.readu32(src, offset + 8), buffer.readu32(previous, offset + 8)
+		local d2 = bit32.bxor(
+			bit32.bor(a2, 0x80808080) - bit32.band(b2, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a2, b2)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 8, d2)
+
+		local a3, b3 = buffer.readu32(src, offset + 12), buffer.readu32(previous, offset + 12)
+		local d3 = bit32.bxor(
+			bit32.bor(a3, 0x80808080) - bit32.band(b3, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a3, b3)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset + 12, d3)
+
+		local z0 = bit32.band(bit32.bnot(bit32.bor(bit32.band(d0, 0x7F7F7F7F) + 0x7F7F7F7F, d0)), 0x80808080)
+		local z1 = bit32.band(bit32.bnot(bit32.bor(bit32.band(d1, 0x7F7F7F7F) + 0x7F7F7F7F, d1)), 0x80808080)
+		local z2 = bit32.band(bit32.bnot(bit32.bor(bit32.band(d2, 0x7F7F7F7F) + 0x7F7F7F7F, d2)), 0x80808080)
+		local z3 = bit32.band(bit32.bnot(bit32.bor(bit32.band(d3, 0x7F7F7F7F) + 0x7F7F7F7F, d3)), 0x80808080)
+		local sum = bit32.rshift(z0, 7) + bit32.rshift(z1, 7) + bit32.rshift(z2, 7) + bit32.rshift(z3, 7)
+		sum += bit32.rshift(sum, 16)
+		zeroBytes += bit32.band(sum + bit32.rshift(sum, 8), 0x1F)
+	end
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
+		local a, b = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		local d = bit32.bxor(
+			bit32.bor(a, 0x80808080) - bit32.band(b, 0x7F7F7F7F),
+			bit32.band(bit32.bnot(bit32.bxor(a, b)), 0x80808080)
+		)
+		buffer.writeu32(dst, offset, d)
+		local z = bit32.band(bit32.bnot(bit32.bor(bit32.band(d, 0x7F7F7F7F) + 0x7F7F7F7F, d)), 0x80808080)
+		local sum = bit32.rshift(z, 7)
+		sum += bit32.rshift(sum, 16)
+		zeroBytes += bit32.band(sum + bit32.rshift(sum, 8), 0x07)
+	end
+
+	for offset = wordEnd, len - 1 do
+		local d = bit32.band(buffer.readu8(src, offset) - buffer.readu8(previous, offset), 0xFF)
+		buffer.writeu8(dst, offset, d)
+		if d == 0 then
+			zeroBytes += 1
+		end
+	end
+
+	return zeroBytes
+end
+
+local function addBufferTo(src: buffer, previous: buffer, dst: buffer, len: number)
+	if len <= RELIABLE_HEADER_SIZE then
+		return
+	end
+
+	local end16 = len - ((len - RELIABLE_HEADER_SIZE) % 16)
+	for offset = RELIABLE_HEADER_SIZE, end16 - 16, 16 do
+		local a0, b0 = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		buffer.writeu32(
+			dst,
+			offset,
+			bit32.bxor(
+				bit32.band(a0, 0x7F7F7F7F) + bit32.band(b0, 0x7F7F7F7F),
+				bit32.band(bit32.bxor(a0, b0), 0x80808080)
+			)
+		)
+		local a1, b1 = buffer.readu32(src, offset + 4), buffer.readu32(previous, offset + 4)
+		buffer.writeu32(
+			dst,
+			offset + 4,
+			bit32.bxor(
+				bit32.band(a1, 0x7F7F7F7F) + bit32.band(b1, 0x7F7F7F7F),
+				bit32.band(bit32.bxor(a1, b1), 0x80808080)
+			)
+		)
+		local a2, b2 = buffer.readu32(src, offset + 8), buffer.readu32(previous, offset + 8)
+		buffer.writeu32(
+			dst,
+			offset + 8,
+			bit32.bxor(
+				bit32.band(a2, 0x7F7F7F7F) + bit32.band(b2, 0x7F7F7F7F),
+				bit32.band(bit32.bxor(a2, b2), 0x80808080)
+			)
+		)
+		local a3, b3 = buffer.readu32(src, offset + 12), buffer.readu32(previous, offset + 12)
+		buffer.writeu32(
+			dst,
+			offset + 12,
+			bit32.bxor(
+				bit32.band(a3, 0x7F7F7F7F) + bit32.band(b3, 0x7F7F7F7F),
+				bit32.band(bit32.bxor(a3, b3), 0x80808080)
+			)
+		)
+	end
+
+	local wordEnd = len - ((len - RELIABLE_HEADER_SIZE) % 4)
+	for offset = end16, wordEnd - 4, 4 do
+		local a, b = buffer.readu32(src, offset), buffer.readu32(previous, offset)
+		buffer.writeu32(
+			dst,
+			offset,
+			bit32.bxor(bit32.band(a, 0x7F7F7F7F) + bit32.band(b, 0x7F7F7F7F), bit32.band(bit32.bxor(a, b), 0x80808080))
+		)
+	end
+
+	for offset = wordEnd, len - 1 do
+		buffer.writeu8(dst, offset, bit32.band(buffer.readu8(src, offset) + buffer.readu8(previous, offset), 0xFF))
+	end
 end
 
 local function countXorZeroBytes(current: buffer, previous: buffer, len: number, maxNonZero: number?): number
@@ -581,15 +776,16 @@ local function countXorZeroBytes(current: buffer, previous: buffer, len: number,
 	return zeroBytes
 end
 
-local function transposeMatrix(
-	batch: buffer,
-	offset: number,
+local function transposeMatrixTo(
+	src: buffer,
+	srcOffset: number,
 	srcRows: number,
 	srcCols: number,
-	scratch: buffer
+	dst: buffer,
+	dstOffset: number
 ): boolean
 	local matrixLen = srcRows * srcCols
-	if offset + matrixLen > buffer.len(batch) or matrixLen > buffer.len(scratch) then
+	if src == dst or srcOffset + matrixLen > buffer.len(src) or dstOffset + matrixLen > buffer.len(dst) then
 		return false
 	end
 
@@ -605,13 +801,13 @@ local function transposeMatrix(
 
 	-- 4x4 byte-block butterfly keeps 2-arg bit32 calls on FASTCALL2
 	for col = 0, fullCols - 1, 4 do
-		local dstBase = col * srcRows
-		local srcPos = offset + col
+		local dstBase = dstOffset + col * srcRows
+		local srcPos = srcOffset + col
 		for row = 0, fullRows - 1, 4 do
-			local w0 = buffer.readu32(batch, srcPos)
-			local w1 = buffer.readu32(batch, srcPos + stride1)
-			local w2 = buffer.readu32(batch, srcPos + stride2)
-			local w3 = buffer.readu32(batch, srcPos + stride3)
+			local w0 = buffer.readu32(src, srcPos)
+			local w1 = buffer.readu32(src, srcPos + stride1)
+			local w2 = buffer.readu32(src, srcPos + stride2)
+			local w3 = buffer.readu32(src, srcPos + stride3)
 			srcPos += stride4
 
 			local t0 = bit32.bor(bit32.band(w0, 0x00FF00FF), bit32.lshift(bit32.band(w1, 0x00FF00FF), 8))
@@ -620,39 +816,375 @@ local function transposeMatrix(
 			local t3 = bit32.bor(bit32.band(bit32.rshift(w2, 8), 0x00FF00FF), bit32.band(w3, 0xFF00FF00))
 
 			local dstPos = dstBase + row
-			buffer.writeu32(scratch, dstPos, bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16)))
-			buffer.writeu32(scratch, dstPos + dstStride1, bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16)))
-			buffer.writeu32(scratch, dstPos + dstStride2, bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000)))
-			buffer.writeu32(scratch, dstPos + dstStride3, bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000)))
+			buffer.writeu32(dst, dstPos, bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16)))
+			buffer.writeu32(dst, dstPos + dstStride1, bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16)))
+			buffer.writeu32(dst, dstPos + dstStride2, bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000)))
+			buffer.writeu32(dst, dstPos + dstStride3, bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000)))
 		end
 	end
 
 	for col = fullCols, srcCols - 1 do
-		local dstBase = col * srcRows
+		local dstBase = dstOffset + col * srcRows
+		local srcPos = srcOffset + col
+		for row = 0, srcRows - 1 do
+			buffer.writeu8(dst, dstBase + row, buffer.readu8(src, srcPos))
+			srcPos += srcCols
+		end
+	end
+
+	for row = fullRows, srcRows - 1 do
+		local srcBase = srcOffset + row * srcCols
+		local dstBase = dstOffset + row
+		for col = 0, fullCols - 1 do
+			buffer.writeu8(dst, dstBase + col * srcRows, buffer.readu8(src, srcBase + col))
+		end
+	end
+
+	return true
+end
+
+local function subTransposeMatrixTo(
+	current: buffer,
+	previous: buffer,
+	dst: buffer,
+	offset: number,
+	srcRows: number,
+	srcCols: number
+): (boolean, boolean)
+	local matrixLen = srcRows * srcCols
+	if
+		current == dst
+		or previous == dst
+		or offset + matrixLen > buffer.len(current)
+		or offset + matrixLen > buffer.len(previous)
+		or offset + matrixLen > buffer.len(dst)
+	then
+		return false, false
+	end
+
+	local fullRows = srcRows - (srcRows % 4)
+	local fullCols = srcCols - (srcCols % 4)
+	local stride1 = srcCols
+	local stride2 = srcCols * 2
+	local stride3 = srcCols * 3
+	local stride4 = srcCols * 4
+	local dstStride1 = srcRows
+	local dstStride2 = srcRows * 2
+	local dstStride3 = srcRows * 3
+	local anyNonZero = 0
+
+	for col = 0, fullCols - 1, 4 do
+		local dstBase = offset + col * srcRows
+		local srcPos = offset + col
+		for row = 0, fullRows - 1, 4 do
+			local a0, b0 = buffer.readu32(current, srcPos), buffer.readu32(previous, srcPos)
+			local w0 = bit32.bxor(
+				bit32.bor(a0, 0x80808080) - bit32.band(b0, 0x7F7F7F7F),
+				bit32.band(bit32.bnot(bit32.bxor(a0, b0)), 0x80808080)
+			)
+			local a1, b1 = buffer.readu32(current, srcPos + stride1), buffer.readu32(previous, srcPos + stride1)
+			local w1 = bit32.bxor(
+				bit32.bor(a1, 0x80808080) - bit32.band(b1, 0x7F7F7F7F),
+				bit32.band(bit32.bnot(bit32.bxor(a1, b1)), 0x80808080)
+			)
+			local a2, b2 = buffer.readu32(current, srcPos + stride2), buffer.readu32(previous, srcPos + stride2)
+			local w2 = bit32.bxor(
+				bit32.bor(a2, 0x80808080) - bit32.band(b2, 0x7F7F7F7F),
+				bit32.band(bit32.bnot(bit32.bxor(a2, b2)), 0x80808080)
+			)
+			local a3, b3 = buffer.readu32(current, srcPos + stride3), buffer.readu32(previous, srcPos + stride3)
+			local w3 = bit32.bxor(
+				bit32.bor(a3, 0x80808080) - bit32.band(b3, 0x7F7F7F7F),
+				bit32.band(bit32.bnot(bit32.bxor(a3, b3)), 0x80808080)
+			)
+			srcPos += stride4
+
+			anyNonZero = bit32.bor(anyNonZero, bit32.bor(bit32.bor(w0, w1), bit32.bor(w2, w3)))
+
+			local t0 = bit32.bor(bit32.band(w0, 0x00FF00FF), bit32.lshift(bit32.band(w1, 0x00FF00FF), 8))
+			local t1 = bit32.bor(bit32.band(bit32.rshift(w0, 8), 0x00FF00FF), bit32.band(w1, 0xFF00FF00))
+			local t2 = bit32.bor(bit32.band(w2, 0x00FF00FF), bit32.lshift(bit32.band(w3, 0x00FF00FF), 8))
+			local t3 = bit32.bor(bit32.band(bit32.rshift(w2, 8), 0x00FF00FF), bit32.band(w3, 0xFF00FF00))
+
+			local dstPos = dstBase + row
+			buffer.writeu32(dst, dstPos, bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16)))
+			buffer.writeu32(dst, dstPos + dstStride1, bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16)))
+			buffer.writeu32(dst, dstPos + dstStride2, bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000)))
+			buffer.writeu32(dst, dstPos + dstStride3, bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000)))
+		end
+	end
+
+	for col = fullCols, srcCols - 1 do
+		local dstBase = offset + col * srcRows
 		local srcPos = offset + col
 		for row = 0, srcRows - 1 do
-			buffer.writeu8(scratch, dstBase + row, buffer.readu8(batch, srcPos))
+			local d = bit32.band(buffer.readu8(current, srcPos) - buffer.readu8(previous, srcPos), 0xFF)
+			anyNonZero = bit32.bor(anyNonZero, d)
+			buffer.writeu8(dst, dstBase + row, d)
 			srcPos += srcCols
 		end
 	end
 
 	for row = fullRows, srcRows - 1 do
 		local srcBase = offset + row * srcCols
+		local dstBase = offset + row
 		for col = 0, fullCols - 1 do
-			buffer.writeu8(scratch, col * srcRows + row, buffer.readu8(batch, srcBase + col))
+			local srcPos = srcBase + col
+			local d = bit32.band(buffer.readu8(current, srcPos) - buffer.readu8(previous, srcPos), 0xFF)
+			anyNonZero = bit32.bor(anyNonZero, d)
+			buffer.writeu8(dst, dstBase + col * srcRows, d)
 		end
 	end
 
-	buffer.copy(batch, offset, scratch, 0, matrixLen)
+	return true, anyNonZero ~= 0
+end
+
+local function untransposeAddMatrixTo(
+	src: buffer,
+	previous: buffer,
+	dst: buffer,
+	offset: number,
+	srcRows: number,
+	srcCols: number
+): boolean
+	local matrixLen = srcRows * srcCols
+	if
+		src == dst
+		or previous == dst
+		or offset + matrixLen > buffer.len(src)
+		or offset + matrixLen > buffer.len(previous)
+		or offset + matrixLen > buffer.len(dst)
+	then
+		return false
+	end
+
+	local fullRows = srcRows - (srcRows % 4)
+	local fullCols = srcCols - (srcCols % 4)
+	local stride1 = srcCols
+	local stride2 = srcCols * 2
+	local stride3 = srcCols * 3
+	local stride4 = srcCols * 4
+	local dstStride1 = srcRows
+	local dstStride2 = srcRows * 2
+	local dstStride3 = srcRows * 3
+
+	for col = 0, fullCols - 1, 4 do
+		local dstBase = offset + col * srcRows
+		local srcPos = offset + col
+		for row = 0, fullRows - 1, 4 do
+			local w0 = buffer.readu32(src, srcPos)
+			local w1 = buffer.readu32(src, srcPos + stride1)
+			local w2 = buffer.readu32(src, srcPos + stride2)
+			local w3 = buffer.readu32(src, srcPos + stride3)
+			srcPos += stride4
+
+			local t0 = bit32.bor(bit32.band(w0, 0x00FF00FF), bit32.lshift(bit32.band(w1, 0x00FF00FF), 8))
+			local t1 = bit32.bor(bit32.band(bit32.rshift(w0, 8), 0x00FF00FF), bit32.band(w1, 0xFF00FF00))
+			local t2 = bit32.bor(bit32.band(w2, 0x00FF00FF), bit32.lshift(bit32.band(w3, 0x00FF00FF), 8))
+			local t3 = bit32.bor(bit32.band(bit32.rshift(w2, 8), 0x00FF00FF), bit32.band(w3, 0xFF00FF00))
+
+			local o0 = bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16))
+			local o1 = bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16))
+			local o2 = bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000))
+			local o3 = bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000))
+
+			local dstPos = dstBase + row
+			local p0 = buffer.readu32(previous, dstPos)
+			buffer.writeu32(
+				dst,
+				dstPos,
+				bit32.bxor(
+					bit32.band(o0, 0x7F7F7F7F) + bit32.band(p0, 0x7F7F7F7F),
+					bit32.band(bit32.bxor(o0, p0), 0x80808080)
+				)
+			)
+			local dstPos1 = dstPos + dstStride1
+			local p1 = buffer.readu32(previous, dstPos1)
+			buffer.writeu32(
+				dst,
+				dstPos1,
+				bit32.bxor(
+					bit32.band(o1, 0x7F7F7F7F) + bit32.band(p1, 0x7F7F7F7F),
+					bit32.band(bit32.bxor(o1, p1), 0x80808080)
+				)
+			)
+			local dstPos2 = dstPos + dstStride2
+			local p2 = buffer.readu32(previous, dstPos2)
+			buffer.writeu32(
+				dst,
+				dstPos2,
+				bit32.bxor(
+					bit32.band(o2, 0x7F7F7F7F) + bit32.band(p2, 0x7F7F7F7F),
+					bit32.band(bit32.bxor(o2, p2), 0x80808080)
+				)
+			)
+			local dstPos3 = dstPos + dstStride3
+			local p3 = buffer.readu32(previous, dstPos3)
+			buffer.writeu32(
+				dst,
+				dstPos3,
+				bit32.bxor(
+					bit32.band(o3, 0x7F7F7F7F) + bit32.band(p3, 0x7F7F7F7F),
+					bit32.band(bit32.bxor(o3, p3), 0x80808080)
+				)
+			)
+		end
+	end
+
+	for col = fullCols, srcCols - 1 do
+		local dstBase = offset + col * srcRows
+		local srcPos = offset + col
+		for row = 0, srcRows - 1 do
+			local dstPos = dstBase + row
+			buffer.writeu8(dst, dstPos, bit32.band(buffer.readu8(src, srcPos) + buffer.readu8(previous, dstPos), 0xFF))
+			srcPos += srcCols
+		end
+	end
+
+	for row = fullRows, srcRows - 1 do
+		local srcBase = offset + row * srcCols
+		local dstBase = offset + row
+		for col = 0, fullCols - 1 do
+			local dstPos = dstBase + col * srcRows
+			buffer.writeu8(
+				dst,
+				dstPos,
+				bit32.band(buffer.readu8(src, srcBase + col) + buffer.readu8(previous, dstPos), 0xFF)
+			)
+		end
+	end
+
 	return true
 end
 
-local function transposePayloads(batch: buffer, shape: TransposeShape, scratch: buffer): boolean
-	return transposeMatrix(batch, shape.offset, shape.rows, shape.width, scratch)
+local function untransposeXorMatrixTo(
+	src: buffer,
+	previous: buffer,
+	dst: buffer,
+	offset: number,
+	srcRows: number,
+	srcCols: number
+): boolean
+	local matrixLen = srcRows * srcCols
+	if
+		src == dst
+		or previous == dst
+		or offset + matrixLen > buffer.len(src)
+		or offset + matrixLen > buffer.len(previous)
+		or offset + matrixLen > buffer.len(dst)
+	then
+		return false
+	end
+
+	local fullRows = srcRows - (srcRows % 4)
+	local fullCols = srcCols - (srcCols % 4)
+	local stride1 = srcCols
+	local stride2 = srcCols * 2
+	local stride3 = srcCols * 3
+	local stride4 = srcCols * 4
+	local dstStride1 = srcRows
+	local dstStride2 = srcRows * 2
+	local dstStride3 = srcRows * 3
+
+	for col = 0, fullCols - 1, 4 do
+		local dstBase = offset + col * srcRows
+		local srcPos = offset + col
+		for row = 0, fullRows - 1, 4 do
+			local w0 = buffer.readu32(src, srcPos)
+			local w1 = buffer.readu32(src, srcPos + stride1)
+			local w2 = buffer.readu32(src, srcPos + stride2)
+			local w3 = buffer.readu32(src, srcPos + stride3)
+			srcPos += stride4
+
+			local t0 = bit32.bor(bit32.band(w0, 0x00FF00FF), bit32.lshift(bit32.band(w1, 0x00FF00FF), 8))
+			local t1 = bit32.bor(bit32.band(bit32.rshift(w0, 8), 0x00FF00FF), bit32.band(w1, 0xFF00FF00))
+			local t2 = bit32.bor(bit32.band(w2, 0x00FF00FF), bit32.lshift(bit32.band(w3, 0x00FF00FF), 8))
+			local t3 = bit32.bor(bit32.band(bit32.rshift(w2, 8), 0x00FF00FF), bit32.band(w3, 0xFF00FF00))
+
+			local dstPos = dstBase + row
+			buffer.writeu32(
+				dst,
+				dstPos,
+				bit32.bxor(bit32.bor(bit32.band(t0, 0xFFFF), bit32.lshift(t2, 16)), buffer.readu32(previous, dstPos))
+			)
+			local dstPos1 = dstPos + dstStride1
+			buffer.writeu32(
+				dst,
+				dstPos1,
+				bit32.bxor(bit32.bor(bit32.band(t1, 0xFFFF), bit32.lshift(t3, 16)), buffer.readu32(previous, dstPos1))
+			)
+			local dstPos2 = dstPos + dstStride2
+			buffer.writeu32(
+				dst,
+				dstPos2,
+				bit32.bxor(
+					bit32.bor(bit32.rshift(t0, 16), bit32.band(t2, 0xFFFF0000)),
+					buffer.readu32(previous, dstPos2)
+				)
+			)
+			local dstPos3 = dstPos + dstStride3
+			buffer.writeu32(
+				dst,
+				dstPos3,
+				bit32.bxor(
+					bit32.bor(bit32.rshift(t1, 16), bit32.band(t3, 0xFFFF0000)),
+					buffer.readu32(previous, dstPos3)
+				)
+			)
+		end
+	end
+
+	for col = fullCols, srcCols - 1 do
+		local dstBase = offset + col * srcRows
+		local srcPos = offset + col
+		for row = 0, srcRows - 1 do
+			local dstPos = dstBase + row
+			buffer.writeu8(dst, dstPos, bit32.bxor(buffer.readu8(src, srcPos), buffer.readu8(previous, dstPos)))
+			srcPos += srcCols
+		end
+	end
+
+	for row = fullRows, srcRows - 1 do
+		local srcBase = offset + row * srcCols
+		local dstBase = offset + row
+		for col = 0, fullCols - 1 do
+			local dstPos = dstBase + col * srcRows
+			buffer.writeu8(dst, dstPos, bit32.bxor(buffer.readu8(src, srcBase + col), buffer.readu8(previous, dstPos)))
+		end
+	end
+
+	return true
 end
 
-local function restoreTransposedPayloads(batch: buffer, shape: TransposeShape, scratch: buffer): boolean
-	return transposeMatrix(batch, shape.offset, shape.width, shape.rows, scratch)
+local function shouldTransposeText(current: buffer, previous: buffer, shape: TransposeShape): boolean
+	-- Independent chat strings stay raw for zstd substring matching even with shared prefixes;
+	-- only uniform text whose non-zero byte deltas repeat across adjacent rows transposes cleanly
+	local width = shape.width
+	local checkCols = math.min(width, TEXT_TRANSPOSE_SAMPLE_BYTES)
+	local sampleRows = math.min(shape.rows - 1, math.max(1, TEXT_TRANSPOSE_SAMPLE_BYTES // checkCols))
+	local zeroCount = 0
+	local changed = 0
+	local matchedDelta = 0
+
+	for row = 0, sampleRows - 1 do
+		local row0 = shape.offset + row * width
+		local row1 = row0 + width
+		for col = 0, checkCols - 1 do
+			local d0 = bit32.band(buffer.readu8(current, row0 + col) - buffer.readu8(previous, row0 + col), 0xFF)
+			if d0 == 0 then
+				zeroCount += 1
+			else
+				changed += 1
+				local d1 = bit32.band(buffer.readu8(current, row1 + col) - buffer.readu8(previous, row1 + col), 0xFF)
+				if d1 == d0 then
+					matchedDelta += 1
+				end
+			end
+		end
+	end
+
+	local totalChecked = sampleRows * checkCols
+	return zeroCount * 2 >= totalChecked and (changed == 0 or matchedDelta * 2 >= changed)
 end
 
 local function readTransposeShape(batch: buffer, logicalLen: number): TransposeShape?
@@ -701,6 +1233,43 @@ local function readTransposeShape(batch: buffer, logicalLen: number): TransposeS
 	}
 end
 
+local function previousMatchesTransposeShape(previous: buffer, logicalLen: number, shape: TransposeShape): boolean
+	if
+		logicalLen < shape.offset
+		or logicalLen > buffer.len(previous)
+		or bit32.band(buffer.readu16(previous, 0), RELIABLE_COUNT_MASK) ~= 1
+		or buffer.readu8(previous, 2) ~= RELIABLE_RUN_MARKER
+	then
+		return false
+	end
+
+	local packetId = buffer.readu8(previous, 3)
+	if shape.offset == 7 then
+		return packetId == RELIABLE_LONG_RUN_MARKER and buffer.readu16(previous, 5) == shape.rows
+	elseif shape.offset == 5 then
+		return packetId ~= RELIABLE_LONG_RUN_MARKER and buffer.readu8(previous, 4) == shape.rows
+	end
+
+	return false
+end
+
+local function finalizeTransposedDelta(
+	deltaSrc: buffer,
+	batch: buffer,
+	shape: TransposeShape,
+	payloadLen: number,
+	flags: number
+): number
+	if transposeMatrixTo(deltaSrc, shape.offset, shape.rows, shape.width, batch, shape.offset) then
+		buffer.copy(batch, RELIABLE_HEADER_SIZE, deltaSrc, RELIABLE_HEADER_SIZE, shape.offset - RELIABLE_HEADER_SIZE)
+		debugStats.deltaTransposed += 1
+		debugStats.deltaTransposedBytes += shape.width * shape.rows
+		return bit32.bor(flags, RELIABLE_TRANSPOSED_FLAG)
+	end
+	buffer.copy(batch, RELIABLE_HEADER_SIZE, deltaSrc, RELIABLE_HEADER_SIZE, payloadLen)
+	return flags
+end
+
 local function encodeReliableDelta(entry: DeltaEntry?, batch: buffer): DeltaEntry
 	local len = buffer.len(batch)
 	local itemCount = readReliableHeader(batch)
@@ -721,57 +1290,139 @@ local function encodeReliableDelta(entry: DeltaEntry?, batch: buffer): DeltaEntr
 	local scratch = getDeltaBuffer(entry.scratch, len)
 	buffer.copy(scratch, 0, batch, 0, len)
 
+	local previous = entry.previous
 	local payloadLen = len - RELIABLE_HEADER_SIZE
-	local textMinZeros = math.floor(payloadLen * TEXT_DELTA_MIN_ZERO_RATIO)
-	local zeroBytes = 0
+	local transposeBytes = if transposeShape then transposeShape.width * transposeShape.rows else 0
+	-- decode derives the untranspose shape from previous, so only transpose when previous matches it exactly
+	local canTransposeShape = transposeShape ~= nil
+		and transposeShape.width >= 2
+		and transposeBytes >= TRANSPOSE_MIN_BYTES
+		and previousMatchesTransposeShape(previous, len, transposeShape :: TransposeShape)
+
 	if compressionProfile == COMPRESSION_TEXT then
+		local textMinZeros = math.floor(payloadLen * TEXT_DELTA_MIN_ZERO_RATIO)
 		-- early exit only when debug zero-byte accounting is off so debugStats.deltaZeroBytes stays exact
 		local maxNonZero = if debugGcEnabled then nil else payloadLen - textMinZeros
-		zeroBytes = countXorZeroBytes(batch, entry.previous, len, maxNonZero)
-	elseif debugGcEnabled or compressionProfile == COMPRESSION_BITPACKED or transposeShape ~= nil then
-		zeroBytes = xorBufferInPlaceCountZeros(batch, entry.previous, len)
-	else
-		xorBufferInPlace(batch, entry.previous, len)
-	end
+		local zeroBytes = countXorZeroBytes(batch, previous, len, maxNonZero)
+		if debugGcEnabled then
+			debugStats.deltaZeroBytes += zeroBytes
+		end
 
-	if debugGcEnabled then
-		debugStats.deltaZeroBytes += zeroBytes
-	end
-
-	local useRaw = compressionProfile == COMPRESSION_TEXT and zeroBytes < textMinZeros
-
-	if useRaw then
-		writeReliableHeader(batch, itemCount, RELIABLE_TRACKED_FLAG)
-		debugStats.deltaRawChosen += 1
-	else
-		if compressionProfile == COMPRESSION_TEXT then
+		if zeroBytes >= textMinZeros then
 			if zeroBytes == payloadLen then
 				buffer.fill(batch, RELIABLE_HEADER_SIZE, 0, payloadLen)
 			else
-				xorBufferInPlace(batch, entry.previous, len)
+				xorBufferTo(batch, previous, batch, len)
+			end
+			writeReliableHeader(batch, itemCount, bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG))
+			debugStats.deltaEncoded += 1
+			debugStats.deltaXorChosen += 1
+		elseif
+			canTransposeShape
+			and (transposeShape :: TransposeShape).width >= 4
+			and shouldTransposeText(batch, previous, transposeShape :: TransposeShape)
+		then
+			local shape = transposeShape :: TransposeShape
+			local flags = bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG))
+			if debugGcEnabled then
+				subBufferTo(scratch, previous, previous, len)
+				flags = finalizeTransposedDelta(previous, batch, shape, payloadLen, flags)
+			else
+				for pos = RELIABLE_HEADER_SIZE, shape.offset - 1 do
+					buffer.writeu8(
+						batch,
+						pos,
+						bit32.band(buffer.readu8(scratch, pos) - buffer.readu8(previous, pos), 0xFF)
+					)
+				end
+				local ok = subTransposeMatrixTo(scratch, previous, batch, shape.offset, shape.rows, shape.width)
+				if ok then
+					debugStats.deltaTransposed += 1
+					debugStats.deltaTransposedBytes += shape.width * shape.rows
+					flags = bit32.bor(flags, RELIABLE_TRANSPOSED_FLAG)
+				else
+					subBufferTo(scratch, previous, batch, len)
+				end
+			end
+			writeReliableHeader(batch, itemCount, flags)
+			debugStats.deltaEncoded += 1
+			debugStats.deltaSubChosen += 1
+		else
+			writeReliableHeader(batch, itemCount, RELIABLE_TRACKED_FLAG)
+			debugStats.deltaRawChosen += 1
+		end
+	elseif compressionProfile == COMPRESSION_BITPACKED then
+		-- bitpacked bools stay XOR so single-bit flips never borrow across adjacent bits
+		local flags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG)
+		if canTransposeShape then
+			local shape = transposeShape :: TransposeShape
+			local zeroBytes = xorBufferToCountZeros(scratch, previous, previous, len)
+			if debugGcEnabled then
+				debugStats.deltaZeroBytes += zeroBytes
+			end
+			if zeroBytes == payloadLen then
+				buffer.fill(batch, RELIABLE_HEADER_SIZE, 0, payloadLen)
+			elseif zeroBytes >= math.floor(transposeBytes * TRANSPOSE_MIN_ZERO_RATIO) then
+				flags = finalizeTransposedDelta(previous, batch, shape, payloadLen, flags)
+			else
+				buffer.copy(batch, RELIABLE_HEADER_SIZE, previous, RELIABLE_HEADER_SIZE, payloadLen)
+			end
+		else
+			if debugGcEnabled then
+				debugStats.deltaZeroBytes += xorBufferToCountZeros(batch, previous, batch, len)
+			else
+				xorBufferTo(batch, previous, batch, len)
 			end
 		end
-
-		local flags = bit32.bor(RELIABLE_TRACKED_FLAG, RELIABLE_DELTA_FLAG)
-		local transposeBytes = if transposeShape then transposeShape.width * transposeShape.rows else 0
-		if
-			transposeShape
-			and transposeBytes >= TRANSPOSE_MIN_BYTES
-			and zeroBytes >= math.floor(transposeBytes * TRANSPOSE_MIN_ZERO_RATIO)
-			and zeroBytes < len - 2
-			and transposePayloads(batch, transposeShape, entry.previous)
-		then
-			flags = bit32.bor(flags, RELIABLE_TRANSPOSED_FLAG)
-			debugStats.deltaTransposed += 1
-			debugStats.deltaTransposedBytes += transposeBytes
-		end
-
 		writeReliableHeader(batch, itemCount, flags)
 		debugStats.deltaEncoded += 1
 		debugStats.deltaXorChosen += 1
+	else
+		local flags = bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_SUB_FLAG))
+		if canTransposeShape then
+			local shape = transposeShape :: TransposeShape
+			if debugGcEnabled then
+				local zeroBytes = subBufferToCountZeros(scratch, previous, previous, len)
+				debugStats.deltaZeroBytes += zeroBytes
+				if zeroBytes == payloadLen then
+					buffer.fill(batch, RELIABLE_HEADER_SIZE, 0, payloadLen)
+				else
+					flags = finalizeTransposedDelta(previous, batch, shape, payloadLen, flags)
+				end
+			else
+				local prefixNonZero = false
+				for pos = RELIABLE_HEADER_SIZE, shape.offset - 1 do
+					local d = bit32.band(buffer.readu8(scratch, pos) - buffer.readu8(previous, pos), 0xFF)
+					buffer.writeu8(batch, pos, d)
+					if d ~= 0 then
+						prefixNonZero = true
+					end
+				end
+				local ok, matrixNonZero =
+					subTransposeMatrixTo(scratch, previous, batch, shape.offset, shape.rows, shape.width)
+				if ok then
+					if prefixNonZero or matrixNonZero then
+						debugStats.deltaTransposed += 1
+						debugStats.deltaTransposedBytes += shape.width * shape.rows
+						flags = bit32.bor(flags, RELIABLE_TRANSPOSED_FLAG)
+					end
+				else
+					subBufferTo(scratch, previous, batch, len)
+				end
+			end
+		else
+			if debugGcEnabled then
+				debugStats.deltaZeroBytes += subBufferToCountZeros(batch, previous, batch, len)
+			else
+				subBufferTo(batch, previous, batch, len)
+			end
+		end
+		writeReliableHeader(batch, itemCount, flags)
+		debugStats.deltaEncoded += 1
+		debugStats.deltaSubChosen += 1
 	end
 
-	entry.scratch = entry.previous
+	entry.scratch = previous
 	entry.previous = scratch
 	entry.len = len
 	debugStats.deltaStoredBytes += len
@@ -785,7 +1436,7 @@ local function decodeReliableDelta(entry: DeltaEntry?, batch: buffer): (DeltaEnt
 		return entry, true
 	end
 
-	local itemCount, isTracked, isDelta, isTransposed = readReliableHeader(batch)
+	local itemCount, isTracked, isDelta, isTransposed, isSub = readReliableHeader(batch)
 
 	if not isTracked then
 		return entry, true
@@ -803,21 +1454,44 @@ local function decodeReliableDelta(entry: DeltaEntry?, batch: buffer): (DeltaEnt
 	end
 
 	local scratch = getDeltaBuffer(entry.scratch, len)
+	local previous = entry.previous
 	if isTransposed then
 		-- Delta history buffers keep their capacity when a later batch is
 		-- smaller, so shape parsing must use the stored logical length
-		local shape = readTransposeShape(entry.previous, entry.len)
-		if not shape or not restoreTransposedPayloads(batch, shape, scratch) then
+		local shape = readTransposeShape(previous, entry.len)
+		if not shape then
 			debugStats.deltaSkipped += 1
 			return entry, false
 		end
+		local ok = if isSub
+			then untransposeAddMatrixTo(batch, previous, scratch, shape.offset, shape.width, shape.rows)
+			else untransposeXorMatrixTo(batch, previous, scratch, shape.offset, shape.width, shape.rows)
+		if not ok then
+			debugStats.deltaSkipped += 1
+			return entry, false
+		end
+		if isSub then
+			for pos = RELIABLE_HEADER_SIZE, shape.offset - 1 do
+				buffer.writeu8(scratch, pos, bit32.band(buffer.readu8(batch, pos) + buffer.readu8(previous, pos), 0xFF))
+			end
+		else
+			for pos = RELIABLE_HEADER_SIZE, shape.offset - 1 do
+				buffer.writeu8(scratch, pos, bit32.bxor(buffer.readu8(batch, pos), buffer.readu8(previous, pos)))
+			end
+		end
+		writeReliableHeader(scratch, itemCount, 0)
+		buffer.copy(batch, 0, scratch, 0, len)
+	else
+		if isSub then
+			addBufferTo(batch, previous, batch, len)
+		else
+			xorBufferTo(batch, previous, batch, len)
+		end
+		writeReliableHeader(batch, itemCount, 0)
+		buffer.copy(scratch, 0, batch, 0, len)
 	end
 
-	xorBufferInPlace(batch, entry.previous, len)
-	writeReliableHeader(batch, itemCount, 0)
-
-	buffer.copy(scratch, 0, batch, 0, len)
-	entry.scratch = entry.previous
+	entry.scratch = previous
 	entry.previous = scratch
 	entry.len = len
 	debugStats.deltaStoredBytes += len
@@ -1113,7 +1787,7 @@ local function commitStream(stream: Stream, reliable: boolean, seqCounter: numbe
 				groupedHeaderBytesSaved = normalHeaderBytes - groupHeaderBytes
 				ungroupedPackets = 0
 				singleRunGrouped = true
-				if runCount >= TRANSPOSE_MIN_ROWS and stream.uniformSize > 0 then
+				if runCount >= TRANSPOSE_MIN_ROWS and stream.uniformSize >= 2 then
 					transposeShape = {
 						offset = 2 + groupHeaderBytes,
 						width = stream.uniformSize,

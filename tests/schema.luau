@@ -1105,4 +1105,116 @@ do
 	end
 end
 
+do
+	-- Built-in array readSpan/writeSpan cursor accounting and _decodeSafe boundary
+	local function checkSpanRoundTrip(label: string, arrType: any, value: { any }, expectedSafe: boolean)
+		local compiled = SchemaCompiler.compile({ items = arrType })
+		assert(compiled.decodeSafe == expectedSafe, `{label}: decodeSafe expected {expectedSafe}`)
+		assert(arrType.readSpan ~= nil and arrType.writeSpan ~= nil, `{label}: missing readSpan/writeSpan`)
+		local sz = arrType.getSize(value)
+		local buf = buffer.create(sz + 5)
+		local writtenEnd = arrType.writeSpan(buf, 3, value)
+		assert(writtenEnd == 3 + sz, `{label}: writeSpan end {writtenEnd} ~= {3 + sz}`)
+		local got, readEnd = arrType.readSpan(buf, 3)
+		assert(readEnd == 3 + sz, `{label}: readSpan end {readEnd} ~= {3 + sz}`)
+		assert(#got == #value, `{label}: length mismatch {#got} ~= {#value}`)
+	end
+
+	checkSpanRoundTrip("vec3", Types.array(Types.Vector3), { Vector3.new(1, 2, 3), Vector3.new(-4, 5, -6) }, true)
+	checkSpanRoundTrip("vec3f16", Types.array(Types.Vector3F16), { Vector3.new(1, 2, 3), Vector3.new(-4, 5, -6) }, true)
+	checkSpanRoundTrip("string8", Types.array(Types.string8), { "a", "hello", "" }, true)
+	checkSpanRoundTrip("string16", Types.array(Types.string16), { "alpha", "beta" }, true)
+	checkSpanRoundTrip("u8", Types.array(Types.u8), { 0, 1, 127, 255 }, true)
+	checkSpanRoundTrip("f32", Types.array(Types.f32), { 0, 1.5, -3.25 }, true)
+
+	local boolArr = Types.array(Types.bool)
+	for _, n in { 0, 1, 7, 8, 9, 15, 16, 17, 1000 } do
+		local vals = table.create(n)
+		for i = 1, n do
+			vals[i] = (i % 3 == 0)
+		end
+		checkSpanRoundTrip(`bool[{n}]`, boolArr, vals, true)
+	end
+
+	-- Truncated string16 array header must return empty array cleanly
+	local str16Arr = Types.array(Types.string16)
+	local tiny = buffer.create(1)
+	local sOut, sEnd = str16Arr.readSpan(tiny, 0)
+	assert(#sOut == 0 and sEnd == 2, `truncated string16 readSpan got len={#sOut} end={sEnd}`)
+
+	-- Custom fixed-element array keeps decodeSafe == false while still returning exact span cursors
+	local customElem = {
+		read = function(b: buffer, c: number)
+			return buffer.readu16(b, c)
+		end,
+		write = function(b: buffer, c: number, v: number)
+			buffer.writeu16(b, c, v)
+		end,
+		size = 2,
+		getSize = function()
+			return 2
+		end,
+		isFixed = true,
+	} :: any
+	checkSpanRoundTrip("customFixed", Types.array(customElem), { 10, 20, 30 }, false)
+
+	local throwingElem = {
+		read = function()
+			error("boom")
+		end,
+		write = function(b: buffer, c: number, v: number)
+			buffer.writeu8(b, c, v)
+		end,
+		size = 1,
+		getSize = function()
+			return 1
+		end,
+		isFixed = true,
+	} :: any
+	local throwingCompiled = SchemaCompiler.compile({ items = Types.array(throwingElem) })
+	assert(throwingCompiled.decodeSafe == false, "custom throwing element array must keep decodeSafe=false")
+
+	-- Unrolled fixed structs for 4, 5, and 6 fields
+	local s4 = SchemaCompiler.compile({ a = Types.u8, b = Types.u16, c = Types.bool, d = Types.i8 })
+	local p4 = { a = 7, b = 1234, c = true, d = -9 }
+	local b4 = buffer.create(s4.fixedSize :: number)
+	s4.encoder(b4, 0, p4)
+	local o4, l4 = s4.tableDecoder(b4, 0, buffer.len(b4))
+	assert(o4 and l4 == 5 and o4.a == 7 and o4.b == 1234 and o4.c == true and o4.d == -9, "fixed4 mismatch")
+
+	local s5 = SchemaCompiler.compile({ a = Types.u8, b = Types.u16, c = Types.bool, d = Types.i8, e = Types.u32 })
+	local p5 = { a = 1, b = 500, c = false, d = -50, e = 90000 }
+	local b5 = buffer.create(s5.fixedSize :: number)
+	s5.encoder(b5, 0, p5)
+	local o5, l5 = s5.tableDecoder(b5, 0, buffer.len(b5))
+	assert(
+		o5 and l5 == 9 and o5.a == 1 and o5.b == 500 and o5.c == false and o5.d == -50 and o5.e == 90000,
+		"fixed5 mismatch"
+	)
+
+	local s6 = SchemaCompiler.compile({
+		a = Types.u8,
+		b = Types.u16,
+		c = Types.bool,
+		d = Types.i8,
+		e = Types.u32,
+		f = Types.i16,
+	})
+	local p6 = { a = 9, b = 2048, c = true, d = -12, e = 123456, f = -3200 }
+	local b6 = buffer.create(s6.fixedSize :: number)
+	s6.encoder(b6, 0, p6)
+	local o6, l6 = s6.tableDecoder(b6, 0, buffer.len(b6))
+	assert(
+		o6
+			and l6 == 11
+			and o6.a == 9
+			and o6.b == 2048
+			and o6.c == true
+			and o6.d == -12
+			and o6.e == 123456
+			and o6.f == -3200,
+		"fixed6 mismatch"
+	)
+end
+
 print("schema tests passed")

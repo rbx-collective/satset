@@ -19,6 +19,8 @@ export type Type<T> = {
 	-- optional cursor-advancing hooks avoid a second getSize pass on variable fields
 	readSpan: ((b: buffer, cursor: number) -> (T, number))?,
 	writeSpan: ((b: buffer, cursor: number, value: T) -> number)?,
+	-- true only on built-in bounds-checked readers proven non-throwing on valid header cursors
+	_decodeSafe: boolean?,
 }
 
 local Types = {}
@@ -717,6 +719,9 @@ end
 
 local function readString16ArraySpan(b: buffer, cursor: number): ({ any }, number)
 	local bufLen = buffer.len(b)
+	if cursor + 2 > bufLen then
+		return {}, cursor + 2
+	end
 	local len = buffer.readu16(b, cursor)
 	local maxPossible = math.floor((bufLen - cursor - 2) / 2)
 	len = math.min(len, math.max(maxPossible, 0))
@@ -756,274 +761,322 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 	-- Eliminates thousands of per-element function call overheads by inlining buffer operations
 	if elementType == Types.Vector3 then
 		if hasNativeVector3 then
-			return {
-				read = function(b: buffer, cursor: number)
-					local bufLen = buffer.len(b)
-					local len = buffer.readu16(b, cursor)
-					local maxPossible = math.floor((bufLen - cursor - 2) / 12)
-					len = math.min(len, math.max(maxPossible, 0))
-					local arr, pos = table.create(len), cursor + 2
-					for i = 1, len do
-						local v = bufferAny.readvectorf32x3(b, pos)
-						if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
-							arr[i] = v
-						else
-							arr[i] = Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
-						end
-						pos += 12
-					end
-					return arr
-				end,
-				write = function(b: buffer, cursor: number, value: { any })
-					local len = #value
-					buffer.writeu16(b, cursor, len)
-					local pos = cursor + 2
-					for i = 1, len do
-						local val = value[i]
-						if (val.X - val.X) + (val.Y - val.Y) + (val.Z - val.Z) == 0 then
-							bufferAny.writevectorf32x3(b, pos, val)
-						else
-							bufferAny.writevectorf32x3(
-								b,
-								pos,
-								Vector3.new(sanitizeFloat(val.X), sanitizeFloat(val.Y), sanitizeFloat(val.Z))
-							)
-						end
-						pos += 12
-					end
-				end,
-				size = 2,
-				getSize = function(value: { any })
-					return 2 + (#value * 12)
-				end,
-				isFixed = false,
-			}
-		end
-		return {
-			read = function(b: buffer, cursor: number)
+			local function readVec3Span(b: buffer, cursor: number): ({ any }, number)
 				local bufLen = buffer.len(b)
 				local len = buffer.readu16(b, cursor)
-				-- Cap allocation: exploiter can't claim 65535 elements in a tiny buffer.
 				local maxPossible = math.floor((bufLen - cursor - 2) / 12)
 				len = math.min(len, math.max(maxPossible, 0))
 				local arr, pos = table.create(len), cursor + 2
 				for i = 1, len do
-					local x = buffer.readf32(b, pos)
-					local y = buffer.readf32(b, pos + 4)
-					local z = buffer.readf32(b, pos + 8)
-					arr[i] = Vector3.new(
-						if x == x and x ~= math.huge and x ~= -math.huge then x else 0,
-						if y == y and y ~= math.huge and y ~= -math.huge then y else 0,
-						if z == z and z ~= math.huge and z ~= -math.huge then z else 0
-					)
+					local v = bufferAny.readvectorf32x3(b, pos)
+					if (v.X - v.X) + (v.Y - v.Y) + (v.Z - v.Z) == 0 then
+						arr[i] = v
+					else
+						arr[i] = Vector3.new(sanitizeFloat(v.X), sanitizeFloat(v.Y), sanitizeFloat(v.Z))
+					end
 					pos += 12
 				end
-				return arr
-			end,
-			write = function(b: buffer, cursor: number, value: { any })
+				return arr, pos
+			end
+			local function writeVec3Span(b: buffer, cursor: number, value: { any }): number
 				local len = #value
 				buffer.writeu16(b, cursor, len)
 				local pos = cursor + 2
 				for i = 1, len do
 					local val = value[i]
-					local x, y, z = val.X, val.Y, val.Z
-					buffer.writef32(b, pos, if x == x and x ~= math.huge and x ~= -math.huge then x else 0)
-					buffer.writef32(b, pos + 4, if y == y and y ~= math.huge and y ~= -math.huge then y else 0)
-					buffer.writef32(b, pos + 8, if z == z and z ~= math.huge and z ~= -math.huge then z else 0)
+					if (val.X - val.X) + (val.Y - val.Y) + (val.Z - val.Z) == 0 then
+						bufferAny.writevectorf32x3(b, pos, val)
+					else
+						bufferAny.writevectorf32x3(
+							b,
+							pos,
+							Vector3.new(sanitizeFloat(val.X), sanitizeFloat(val.Y), sanitizeFloat(val.Z))
+						)
+					end
 					pos += 12
 				end
+				return pos
+			end
+			return {
+				read = function(b: buffer, cursor: number)
+					local arr = readVec3Span(b, cursor)
+					return arr
+				end,
+				write = function(b: buffer, cursor: number, value: { any })
+					writeVec3Span(b, cursor, value)
+				end,
+				readSpan = readVec3Span,
+				writeSpan = writeVec3Span,
+				size = 2,
+				getSize = function(value: { any })
+					return 2 + (#value * 12)
+				end,
+				isFixed = false,
+				_decodeSafe = true,
+			}
+		end
+		local function readVec3ScalarSpan(b: buffer, cursor: number): ({ any }, number)
+			local bufLen = buffer.len(b)
+			local len = buffer.readu16(b, cursor)
+			-- Cap allocation: exploiter can't claim 65535 elements in a tiny buffer.
+			local maxPossible = math.floor((bufLen - cursor - 2) / 12)
+			len = math.min(len, math.max(maxPossible, 0))
+			local arr, pos = table.create(len), cursor + 2
+			for i = 1, len do
+				local x = buffer.readf32(b, pos)
+				local y = buffer.readf32(b, pos + 4)
+				local z = buffer.readf32(b, pos + 8)
+				arr[i] = Vector3.new(
+					if x == x and x ~= math.huge and x ~= -math.huge then x else 0,
+					if y == y and y ~= math.huge and y ~= -math.huge then y else 0,
+					if z == z and z ~= math.huge and z ~= -math.huge then z else 0
+				)
+				pos += 12
+			end
+			return arr, pos
+		end
+		local function writeVec3ScalarSpan(b: buffer, cursor: number, value: { any }): number
+			local len = #value
+			buffer.writeu16(b, cursor, len)
+			local pos = cursor + 2
+			for i = 1, len do
+				local val = value[i]
+				local x, y, z = val.X, val.Y, val.Z
+				buffer.writef32(b, pos, if x == x and x ~= math.huge and x ~= -math.huge then x else 0)
+				buffer.writef32(b, pos + 4, if y == y and y ~= math.huge and y ~= -math.huge then y else 0)
+				buffer.writef32(b, pos + 8, if z == z and z ~= math.huge and z ~= -math.huge then z else 0)
+				pos += 12
+			end
+			return pos
+		end
+		return {
+			read = function(b: buffer, cursor: number)
+				local arr = readVec3ScalarSpan(b, cursor)
+				return arr
 			end,
+			write = function(b: buffer, cursor: number, value: { any })
+				writeVec3ScalarSpan(b, cursor, value)
+			end,
+			readSpan = readVec3ScalarSpan,
+			writeSpan = writeVec3ScalarSpan,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + (#value * 12)
 			end,
 			isFixed = false,
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.Vector3F16 then
+		local readF16Span = if hasNativeVectorCtor
+			then function(b: buffer, cursor: number): ({ any }, number)
+				local bufLen = buffer.len(b)
+				local len = buffer.readu16(b, cursor)
+				-- cap allocation so a forged header cannot request 65535 elements from a tiny buffer
+				local maxPossible = math.floor((bufLen - cursor - 2) / 6)
+				len = math.min(len, math.max(maxPossible, 0))
+				local arr, pos = table.create(len), cursor + 2
+				for i = 1, len do
+					arr[i] = vector.create(
+						unpackF16(buffer.readu16(b, pos)),
+						unpackF16(buffer.readu16(b, pos + 2)),
+						unpackF16(buffer.readu16(b, pos + 4))
+					) :: any
+					pos += 6
+				end
+				return arr, pos
+			end
+			else function(b: buffer, cursor: number): ({ any }, number)
+				local bufLen = buffer.len(b)
+				local len = buffer.readu16(b, cursor)
+				local maxPossible = math.floor((bufLen - cursor - 2) / 6)
+				len = math.min(len, math.max(maxPossible, 0))
+				local arr, pos = table.create(len), cursor + 2
+				for i = 1, len do
+					arr[i] = Vector3.new(
+						unpackF16(buffer.readu16(b, pos)),
+						unpackF16(buffer.readu16(b, pos + 2)),
+						unpackF16(buffer.readu16(b, pos + 4))
+					)
+					pos += 6
+				end
+				return arr, pos
+			end
+		local writeF16Span = if hasNativeVector3
+			then function(b: buffer, cursor: number, value: { any }): number
+				local len = #value
+				buffer.writeu16(b, cursor, len)
+				local pos = cursor + 2
+				for i = 1, len do
+					local val = value[i]
+					bufferAny.writevectorf32x3(f32Scratch, 0, val)
+					local bx = buffer.readu32(f32Scratch, 0)
+					local by = buffer.readu32(f32Scratch, 4)
+					local bz = buffer.readu32(f32Scratch, 8)
+					local ax = bit32.band(bx, 0x7FFFFFFF)
+					local ay = bit32.band(by, 0x7FFFFFFF)
+					local az = bit32.band(bz, 0x7FFFFFFF)
+					local nx = bit32.band(ax - 0x38800000, 0xFFFFFFFF)
+					local ny = bit32.band(ay - 0x38800000, 0xFFFFFFFF)
+					local nz = bit32.band(az - 0x38800000, 0xFFFFFFFF)
+					local hx: number
+					local hy: number
+					local hz: number
+					if bit32.bor(nx, ny, nz) < 0x0EFFE000 then
+						hx = bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+						hy = bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+						hz = bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+					else
+						hx = if nx < 0x0EFFE000
+							then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
+							elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, val.X)
+						hy = if ny < 0x0EFFE000
+							then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
+							elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, val.Y)
+						hz = if nz < 0x0EFFE000
+							then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
+							elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
+							else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, val.Z)
+					end
+					buffer.writeu32(b, pos, bit32.bor(hx, bit32.lshift(hy, 16)))
+					buffer.writeu16(b, pos + 4, hz)
+					pos += 6
+				end
+				return pos
+			end
+			else function(b: buffer, cursor: number, value: { any }): number
+				local len = #value
+				buffer.writeu16(b, cursor, len)
+				local pos = cursor + 2
+				for i = 1, len do
+					local val = value[i]
+					buffer.writeu16(b, pos, packF16(val.X))
+					buffer.writeu16(b, pos + 2, packF16(val.Y))
+					buffer.writeu16(b, pos + 4, packF16(val.Z))
+					pos += 6
+				end
+				return pos
+			end
 		return {
-			read = if hasNativeVectorCtor
-				then function(b: buffer, cursor: number)
-					local bufLen = buffer.len(b)
-					local len = buffer.readu16(b, cursor)
-					-- cap allocation so a forged header cannot request 65535 elements from a tiny buffer
-					local maxPossible = math.floor((bufLen - cursor - 2) / 6)
-					len = math.min(len, math.max(maxPossible, 0))
-					local arr, pos = table.create(len), cursor + 2
-					for i = 1, len do
-						arr[i] = vector.create(
-							unpackF16(buffer.readu16(b, pos)),
-							unpackF16(buffer.readu16(b, pos + 2)),
-							unpackF16(buffer.readu16(b, pos + 4))
-						) :: any
-						pos += 6
-					end
-					return arr
-				end
-				else function(b: buffer, cursor: number)
-					local bufLen = buffer.len(b)
-					local len = buffer.readu16(b, cursor)
-					local maxPossible = math.floor((bufLen - cursor - 2) / 6)
-					len = math.min(len, math.max(maxPossible, 0))
-					local arr, pos = table.create(len), cursor + 2
-					for i = 1, len do
-						arr[i] = Vector3.new(
-							unpackF16(buffer.readu16(b, pos)),
-							unpackF16(buffer.readu16(b, pos + 2)),
-							unpackF16(buffer.readu16(b, pos + 4))
-						)
-						pos += 6
-					end
-					return arr
-				end,
-			write = if hasNativeVector3
-				then function(b: buffer, cursor: number, value: { any })
-					local len = #value
-					buffer.writeu16(b, cursor, len)
-					local pos = cursor + 2
-					for i = 1, len do
-						local val = value[i]
-						bufferAny.writevectorf32x3(f32Scratch, 0, val)
-						local bx = buffer.readu32(f32Scratch, 0)
-						local by = buffer.readu32(f32Scratch, 4)
-						local bz = buffer.readu32(f32Scratch, 8)
-						local ax = bit32.band(bx, 0x7FFFFFFF)
-						local ay = bit32.band(by, 0x7FFFFFFF)
-						local az = bit32.band(bz, 0x7FFFFFFF)
-						local nx = bit32.band(ax - 0x38800000, 0xFFFFFFFF)
-						local ny = bit32.band(ay - 0x38800000, 0xFFFFFFFF)
-						local nz = bit32.band(az - 0x38800000, 0xFFFFFFFF)
-						local hx: number
-						local hy: number
-						local hz: number
-						if bit32.bor(nx, ny, nz) < 0x0EFFE000 then
-							hx = bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
-							hy = bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
-							hz = bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
-						else
-							hx = if nx < 0x0EFFE000
-								then bit32.band(bit32.rshift(bx, 16), 0x8000) + bit32.rshift(ax - 0x37FFF000, 13)
-								elseif ax == 0 then bit32.band(bit32.rshift(bx, 16), 0x8000)
-								else packF16Slow(bit32.band(bit32.rshift(bx, 16), 0x8000), ax, val.X)
-							hy = if ny < 0x0EFFE000
-								then bit32.band(bit32.rshift(by, 16), 0x8000) + bit32.rshift(ay - 0x37FFF000, 13)
-								elseif ay == 0 then bit32.band(bit32.rshift(by, 16), 0x8000)
-								else packF16Slow(bit32.band(bit32.rshift(by, 16), 0x8000), ay, val.Y)
-							hz = if nz < 0x0EFFE000
-								then bit32.band(bit32.rshift(bz, 16), 0x8000) + bit32.rshift(az - 0x37FFF000, 13)
-								elseif az == 0 then bit32.band(bit32.rshift(bz, 16), 0x8000)
-								else packF16Slow(bit32.band(bit32.rshift(bz, 16), 0x8000), az, val.Z)
-						end
-						buffer.writeu32(b, pos, bit32.bor(hx, bit32.lshift(hy, 16)))
-						buffer.writeu16(b, pos + 4, hz)
-						pos += 6
-					end
-				end
-				else function(b: buffer, cursor: number, value: { any })
-					local len = #value
-					buffer.writeu16(b, cursor, len)
-					local pos = cursor + 2
-					for i = 1, len do
-						local val = value[i]
-						buffer.writeu16(b, pos, packF16(val.X))
-						buffer.writeu16(b, pos + 2, packF16(val.Y))
-						buffer.writeu16(b, pos + 4, packF16(val.Z))
-						pos += 6
-					end
-				end,
+			read = function(b: buffer, cursor: number)
+				local arr = readF16Span(b, cursor)
+				return arr
+			end,
+			write = function(b: buffer, cursor: number, value: { any })
+				writeF16Span(b, cursor, value)
+			end,
+			readSpan = readF16Span,
+			writeSpan = writeF16Span,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + (#value * 6)
 			end,
 			isFixed = false,
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.bool then
+		local function readBoolSpan(b: buffer, cursor: number): ({ any }, number)
+			local bufLen = buffer.len(b)
+			local len = buffer.readu16(b, cursor)
+			local maxPossible = (bufLen - cursor - 2) * 8
+			len = math.min(len, math.max(maxPossible, 0))
+			local arr, pos = table.create(len), cursor + 2
+			local fullEnd = len - (len % 8)
+
+			for i = 1, fullEnd, 8 do
+				local byte = buffer.readu8(b, pos)
+				arr[i] = bit32.btest(byte, 1)
+				arr[i + 1] = bit32.btest(byte, 2)
+				arr[i + 2] = bit32.btest(byte, 4)
+				arr[i + 3] = bit32.btest(byte, 8)
+				arr[i + 4] = bit32.btest(byte, 16)
+				arr[i + 5] = bit32.btest(byte, 32)
+				arr[i + 6] = bit32.btest(byte, 64)
+				arr[i + 7] = bit32.btest(byte, 128)
+				pos += 1
+			end
+
+			if fullEnd < len then
+				local byte = buffer.readu8(b, pos)
+				local bit = 1
+				for i = fullEnd + 1, len do
+					arr[i] = bit32.btest(byte, bit)
+					bit += bit
+				end
+				pos += 1
+			end
+
+			return arr, pos
+		end
+		local function writeBoolSpan(b: buffer, cursor: number, value: { any }): number
+			local len = #value
+			buffer.writeu16(b, cursor, len)
+			local pos = cursor + 2
+			local fullEnd = len - (len % 8)
+
+			for i = 1, fullEnd, 8 do
+				local byte = 0
+				if value[i] then
+					byte += 1
+				end
+				if value[i + 1] then
+					byte += 2
+				end
+				if value[i + 2] then
+					byte += 4
+				end
+				if value[i + 3] then
+					byte += 8
+				end
+				if value[i + 4] then
+					byte += 16
+				end
+				if value[i + 5] then
+					byte += 32
+				end
+				if value[i + 6] then
+					byte += 64
+				end
+				if value[i + 7] then
+					byte += 128
+				end
+				buffer.writeu8(b, pos, byte)
+				pos += 1
+			end
+
+			if fullEnd < len then
+				local byte = 0
+				local bit = 1
+				for i = fullEnd + 1, len do
+					if value[i] then
+						byte += bit
+					end
+					bit += bit
+				end
+				buffer.writeu8(b, pos, byte)
+				pos += 1
+			end
+
+			return pos
+		end
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = (bufLen - cursor - 2) * 8
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				local fullEnd = len - (len % 8)
-
-				for i = 1, fullEnd, 8 do
-					local byte = buffer.readu8(b, pos)
-					arr[i] = bit32.btest(byte, 1)
-					arr[i + 1] = bit32.btest(byte, 2)
-					arr[i + 2] = bit32.btest(byte, 4)
-					arr[i + 3] = bit32.btest(byte, 8)
-					arr[i + 4] = bit32.btest(byte, 16)
-					arr[i + 5] = bit32.btest(byte, 32)
-					arr[i + 6] = bit32.btest(byte, 64)
-					arr[i + 7] = bit32.btest(byte, 128)
-					pos += 1
-				end
-
-				if fullEnd < len then
-					local byte = buffer.readu8(b, pos)
-					local bit = 1
-					for i = fullEnd + 1, len do
-						arr[i] = bit32.btest(byte, bit)
-						bit += bit
-					end
-				end
-
+				local arr = readBoolSpan(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				local fullEnd = len - (len % 8)
-
-				for i = 1, fullEnd, 8 do
-					local byte = 0
-					if value[i] then
-						byte += 1
-					end
-					if value[i + 1] then
-						byte += 2
-					end
-					if value[i + 2] then
-						byte += 4
-					end
-					if value[i + 3] then
-						byte += 8
-					end
-					if value[i + 4] then
-						byte += 16
-					end
-					if value[i + 5] then
-						byte += 32
-					end
-					if value[i + 6] then
-						byte += 64
-					end
-					if value[i + 7] then
-						byte += 128
-					end
-					buffer.writeu8(b, pos, byte)
-					pos += 1
-				end
-
-				if fullEnd < len then
-					local byte = 0
-					local bit = 1
-					for i = fullEnd + 1, len do
-						if value[i] then
-							byte += bit
-						end
-						bit += bit
-					end
-					buffer.writeu8(b, pos, byte)
-				end
+				writeBoolSpan(b, cursor, value)
 			end,
+			readSpan = readBoolSpan,
+			writeSpan = writeBoolSpan,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + math.floor((#value + 7) / 8)
 			end,
 			isFixed = false,
 			compressionProfile = "bitpacked",
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.string8 then
 		return {
@@ -1046,6 +1099,7 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 			end,
 			isFixed = false,
 			compressionProfile = "text",
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.string16 then
 		return {
@@ -1068,65 +1122,88 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 			end,
 			isFixed = false,
 			compressionProfile = "text",
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.u8 then
+		local function readU8Span(b: buffer, cursor: number): ({ any }, number)
+			local bufLen = buffer.len(b)
+			local len = buffer.readu16(b, cursor)
+			local maxPossible = bufLen - cursor - 2
+			len = math.min(len, math.max(maxPossible, 0))
+			local arr, pos = table.create(len), cursor + 2
+			for i = 1, len do
+				arr[i] = buffer.readu8(b, pos)
+				pos += 1
+			end
+			return arr, pos
+		end
+		local function writeU8Span(b: buffer, cursor: number, value: { any }): number
+			local len = #value
+			buffer.writeu16(b, cursor, len)
+			local pos = cursor + 2
+			for i = 1, len do
+				buffer.writeu8(b, pos, value[i])
+				pos += 1
+			end
+			return pos
+		end
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = bufLen - cursor - 2
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				for i = 1, len do
-					arr[i] = buffer.readu8(b, pos)
-					pos += 1
-				end
+				local arr = readU8Span(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				for i = 1, len do
-					buffer.writeu8(b, pos, value[i])
-					pos += 1
-				end
+				writeU8Span(b, cursor, value)
 			end,
+			readSpan = readU8Span,
+			writeSpan = writeU8Span,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + #value
 			end,
 			isFixed = false,
+			_decodeSafe = true,
 		}
 	elseif elementType == Types.f32 then
+		local function readF32Span(b: buffer, cursor: number): ({ any }, number)
+			local bufLen = buffer.len(b)
+			local len = buffer.readu16(b, cursor)
+			local maxPossible = math.floor((bufLen - cursor - 2) / 4)
+			len = math.min(len, math.max(maxPossible, 0))
+			local arr, pos = table.create(len), cursor + 2
+			for i = 1, len do
+				arr[i] = sanitizeFloat(buffer.readf32(b, pos))
+				pos += 4
+			end
+			return arr, pos
+		end
+		local function writeF32Span(b: buffer, cursor: number, value: { any }): number
+			local len = #value
+			buffer.writeu16(b, cursor, len)
+			local pos = cursor + 2
+			for i = 1, len do
+				buffer.writef32(b, pos, sanitizeFloat(value[i]))
+				pos += 4
+			end
+			return pos
+		end
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = math.floor((bufLen - cursor - 2) / 4)
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				for i = 1, len do
-					arr[i] = sanitizeFloat(buffer.readf32(b, pos))
-					pos += 4
-				end
+				local arr = readF32Span(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				for i = 1, len do
-					buffer.writef32(b, pos, sanitizeFloat(value[i]))
-					pos += 4
-				end
+				writeF32Span(b, cursor, value)
 			end,
+			readSpan = readF32Span,
+			writeSpan = writeF32Span,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + (#value * 4)
 			end,
 			isFixed = false,
 			compressionProfile = elementType.compressionProfile,
+			_decodeSafe = true,
 		}
 	end
 
@@ -1136,28 +1213,38 @@ function Types.array(elementType: Type<any>): Type<{ any }>
 		local step = elementType.size
 		local elemRead = elementType.read
 		local elemWrite = elementType.write
+		local function readFixedElemSpan(b: buffer, cursor: number): ({ any }, number)
+			local bufLen = buffer.len(b)
+			local len = buffer.readu16(b, cursor)
+			local maxPossible = math.floor((bufLen - cursor - 2) / step)
+			len = math.min(len, math.max(maxPossible, 0))
+			local arr, pos = table.create(len), cursor + 2
+			for i = 1, len do
+				arr[i] = elemRead(b, pos)
+				pos += step
+			end
+			return arr, pos
+		end
+		local function writeFixedElemSpan(b: buffer, cursor: number, value: { any }): number
+			local len = #value
+			buffer.writeu16(b, cursor, len)
+			local pos = cursor + 2
+			for i = 1, len do
+				elemWrite(b, pos, value[i])
+				pos += step
+			end
+			return pos
+		end
 		return {
 			read = function(b: buffer, cursor: number)
-				local bufLen = buffer.len(b)
-				local len = buffer.readu16(b, cursor)
-				local maxPossible = math.floor((bufLen - cursor - 2) / step)
-				len = math.min(len, math.max(maxPossible, 0))
-				local arr, pos = table.create(len), cursor + 2
-				for i = 1, len do
-					arr[i] = elemRead(b, pos)
-					pos += step
-				end
+				local arr = readFixedElemSpan(b, cursor)
 				return arr
 			end,
 			write = function(b: buffer, cursor: number, value: { any })
-				local len = #value
-				buffer.writeu16(b, cursor, len)
-				local pos = cursor + 2
-				for i = 1, len do
-					elemWrite(b, pos, value[i])
-					pos += step
-				end
+				writeFixedElemSpan(b, cursor, value)
 			end,
+			readSpan = readFixedElemSpan,
+			writeSpan = writeFixedElemSpan,
 			size = 2,
 			getSize = function(value: { any })
 				return 2 + (#value * step)

@@ -92,7 +92,7 @@ Satset distinguishes three terms (see [Terminology](docs/guide/introduction.md#t
 
 - **Buffer-backed batching**. Outgoing events are encoded into binary messages inside Luau buffers and committed as exact-size batches before transport.
 - **Reliable run grouping**. Same-packet reliable message runs share one packet id and one run count.
-- **Adaptive reliable delta**. Direct reliable batches track the previous same-size batch. General payloads use XOR, text can stay raw when XOR is not useful, and any run that holds one uniform-width schema can transpose its delta bytes when zero bytes dominate. Broadcast reliable batches stay raw.
+- **Adaptive reliable delta**. Direct reliable batches track the previous same-size batch. General payloads use modular byte subtraction and transpose single-run uniform-width batches when bytes change. Bitpacked payloads stay on XOR and transpose when zero bytes dominate. Text payloads use XOR when nearly identical, transposed byte subtraction when adjacent rows share repeating byte deltas, and stay raw otherwise. Broadcast reliable batches stay raw.
 - **Nested structs**. Use `Satset.struct(schema)` to build reusable type objects.
 - **ByteNet-style aliases**. `string`, `uint8`, `float64`, and related names map to Satset's shorthand types.
 - **Packet dispatch**. Incoming batches are decoded in place. Each packet listener receives a decoded event table.

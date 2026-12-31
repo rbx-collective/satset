@@ -48,6 +48,13 @@ Run the wire-format golden test with:
 lune run tests/wire-golden.luau
 ```
 
+Run the Batcher delta and stateful PBT tests with:
+
+```sh
+lune run tests/batcher-delta.luau
+lune run tests/batcher-delta-pbt.luau
+```
+
 Rebuild the goldens when a wire-format change is intentional:
 
 ```sh
