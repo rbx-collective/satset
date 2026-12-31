@@ -14,6 +14,17 @@ Each record uses an 11-byte header (`channelId: u8`, `entityId: u32`, `seq: u16`
 
 After a client mounts a channel transport and defines at least one channel, Satset schedules a one-time ready signal with `task.defer` through `transport.sendChannelReady()` (`Bridge.channelTransport()` rides `__SatsetChannelReliable`). The server responds once per player (until `Players.PlayerRemoving` clears it) with one reliable keyframe snapshot per non-empty channel. Define startup channels synchronously before yielding so they are registered before the deferred ready signal fires. Custom headless transports can trigger the same path explicitly with `Channel.requestSync()` on the client or `Channel.syncPlayer(player)` on the server.
 
+## Visibility Scoping
+
+By default, channels replicate every entity globally. To restrict replication to a subset of players, pass a `Group` in `config.group`, pass a `Group` or connected `Player` as the third argument to `channel:create(entityId, initialData, target)`, or switch live entities with `entity:setAudience(target)`.
+
+- **Entering a scope.** New viewers of a `Group` or `Player` scope receive a reliable full keyframe on the next flush.
+- **Leaving a scope.** Departed viewers receive a reliable destroy record (`mask == 0`) on the next flush, including after `Group:remove()` and `Group:destroy()`.
+- **Global and scoped changes.** Moving a globally synced entity to a `Group` or `Player` sends destroy records to non-members; moving it back with `entity:setAudience(nil)` resets to `config.group` (or global broadcast on the channel's configured lane when `config.group` is unset).
+- **Late-join hydration.** `Channel.syncPlayer(player)` sends only entities that are synced and currently visible to `player`.
+- **Single-send batching.** Per-player scoped updates pack into one reliable buffer per frame and chunk unreliable updates at 900 bytes per player. When a player receives both entering keyframes (reliable) and unreliable deltas in the same frame, those flush as one reliable buffer plus unreliable chunk(s).
+- **Missing targeted transport.** Custom adapters that omit `sendChannelToClient` warn once and drop scoped sends instead of broadcasting them.
+
 ## Definition
 
 ```luau
