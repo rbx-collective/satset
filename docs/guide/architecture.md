@@ -164,38 +164,38 @@ sequenceDiagram
     Note over CH: PostSimulation fires once per frame
 
     CH->>CH: _flush()
-    alt dirtyMask != 0
-        CH->>CH: writeDelta(entityData)
-        Note right of CH: Wire: [u8 channelId][u32 entityId][u16 seq][u32 mask][...dirty bytes]
+    alt dirty entities exist
+        CH->>CH: write section (keyframe, delta, or destroy)
+        Note right of CH: Wire: [0xFF][u8 channelId][u8 flags][u32 batchSeq][u16 count][delta-varint IDs][payload]
         CH->>BR: payload buffer
         Note over CH,BR: flush runs through the mounted channel adapter
-        BR->>URE: FireAllClients(deltaBuffer)
-    else dirtyMask == 0
+        BR->>URE: FireAllClients(sectionBuffer)
+    else no dirty entities
         Note right of CH: No changes, nothing sent
     end
 
     Note over URE: Crosses the network boundary
 
-    URE->>Client: OnClientEvent(deltaBuffer)
-    Client->>CH: _applyUpdate(deltaBuffer)
-    CH->>CH: read channelId, entityId, seq, mask
-    alt mask == FULL_MASK (keyframe)
-        CH->>SB: copy entire state from payload
-    else Partial delta
-        loop For each bit set in mask
-            CH->>SB: copy field bytes at field offset
-        end
+    URE->>Client: OnClientEvent(sectionBuffer)
+    Client->>CH: _applyUpdate(sectionBuffer)
+    CH->>CH: validate entire batch (pass 1)
+    alt KIND_KEYFRAME (1)
+        CH->>SB: copy or untranspose full state
+    else KIND_DELTA (2)
+        CH->>SB: patch columns (with optional sub-delta add and untranspose)
+    else KIND_DESTROY (0)
+        CH->>SB: delete entity buffer and record tombstone seq on unreliable lanes
     end
     CH->>Dev: subscriber(entityId, reconstructedState)
 ```
 
-### Wire Format (Channel Delta)
+### Wire Format (Channel Section)
 
 ```luau
-[u8 channelId][u32 entityId][u16 seq][u32 dirtyMask][...dirty field bytes]
+[u8 0xFF][u8 channelId][u8 flags][u32 batchSeq][u16 count][delta-varint IDs][section body]
 ```
 
-When `dirtyMask == 0xFFFFFFFF` (all bits set), the payload contains the full state buffer. When `dirtyMask == 0`, the record is an 11-byte reliable destroy tombstone. `seq` is a wrapping `u16` sequence number checked per entity so older or duplicate unreliable updates are ignored, and deltas arriving before an entity's first keyframe are skipped without allocating state.
+`flags` holds the section kind in bits 0..1 (`0` destroy, `1` keyframe, `2` delta), `FLAG_SUB_DELTA` (`0x04`) for reliable wrapping byte-sub deltas, and `FLAG_TRANSPOSED` (`0x08`) when keyframes (`stateSize > 1`) or multi-byte delta columns have at least 8 rows. `batchSeq` is a channel-wide wrapping `u32` sequence number. Clients reject older or duplicate updates and skip delta rows for entities that have not received an initial keyframe yet, without discarding valid rows in the same section. Clients also keep decoding legacy 11-byte per-entity frames (`[u8 channelId][u32 entityId][u16 seq][u32 mask]`) while the entity's last sequence fits in `u16`.
 
 ### Resync Mechanism
 
