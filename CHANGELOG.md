@@ -6,23 +6,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), version
 
 ## [0.8.0-rc.1] - 2026-12-31
 
-This release candidate brings Channel state replication up to 0.8.0 with destroy tombstones, frame batching, late-join hydration, sequence ordering, and visibility scoping. Packet wire bytes and hot paths match 0.7.0. Treat this build as a pre-release while Channel benchmarks (#59) run.
+Pre-release for the 0.8.0 Channel state replication pass while Channel benchmarks (#59) run. Packet wire bytes and hot paths match 0.7.0.
 
 ### Added
 
-- **Channel removal hook.** Added `Channel:onRemoved(callback)` on the client with `pcall` dispatch and safe disconnect cleanup (#60, closes #55).
-- **Late-join hydration.** Added `Channel.syncPlayer(player)`, `Channel.requestSync()`, and `Channel.removePlayer(player)`, plus `sendChannelToClient`, `sendChannelReady`, and `onChannelReady` on `ChannelTransport` and `Bridge.channelTransport()`. Clients request a full snapshot on join over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
-- **Channel visibility scoping.** Added `ChannelConfig.group`, an optional `target` argument on `channel:create()`, and `entity:setAudience(target?)` to scope entities to a `Group` or single `Player`. `Channel.syncPlayer()` sends only entities visible to that player. Global-only channels stay on a fast path with no extra hot-path cost (#64, closes #58).
+- **Channel removal hook.** Added `Channel:onRemoved(callback)` on the client (#60, closes #55).
+- **Late-join hydration.** Added `Channel.syncPlayer()`, `Channel.requestSync()`, `Channel.removePlayer()`, and optional client-targeted hooks on `ChannelTransport` over `__SatsetChannelReliable` with no new remotes (#63, closes #57).
+- **Channel visibility scoping.** Added `ChannelConfig.group`, `channel:create(id, data?, target?)`, and `entity:setAudience(target?)` for `Group` and per-`Player` scoping with a global-only fast path (#64, closes #58).
 
 ### Changed
 
-- **Channel frame batching and no-op skips.** Reliable channel updates and tombstones now pack into one buffer per frame, and unreliable flushes split at 900 bytes. `entity:set()` skips writes whose encoded bytes do not change, idle flushes allocate no tables, and the client validates full batches before mutating `clientState` (#61, closes #56).
-- **Channel wire header sequence.** Extended the channel header from 9 bytes to 11 bytes by adding a wrapping `u16` per-entity sequence (`channelId u8`, `entityId u32`, `seq u16`, `mask u32`). Clients drop stale unreliable frames and deltas for unknown entities (#63, closes #57).
-- **Release workflow notes.** Restored the `### New Contributors` heading in `.github/workflows/release.yml` when GitHub release notes include new contributors.
+- **Channel frame batching and no-op skips.** Batched reliable channel updates per frame, split unreliable flushes at 900 bytes, skipped byte-unchanged `entity:set()` writes, and validated full batches before mutating `clientState` (#61, closes #56).
+- **Channel wire header sequence.** Extended the channel header from 9 to 11 bytes with a wrapping `u16` per-entity sequence so clients drop stale unreliable frames and unseen deltas (#63, closes #57).
+- **Release notes workflow.** Restored the `### New Contributors` heading in `.github/workflows/release.yml`.
 
 ### Fixed
 
-- **Channel destroy replication.** `entity:destroy()` sends an 11-byte reliable tombstone (`mask == 0`) for synced entities on both reliable and unreliable channels and clears `clientState[entityId]` before calling `:onRemoved()`. Unreliable channels keep bounded tombstone sequences so late packets cannot restore deleted entities, and dead handles ignore `:set()` and duplicate `:destroy()` (#60, #63, closes #55, #57).
+- **Channel destroy replication.** `entity:destroy()` sends an 11-byte reliable tombstone (`mask == 0`), clears `clientState` before `:onRemoved()`, keeps bounded tombstone sequences on unreliable channels, and ignores dead-handle calls (#60, #63, closes #55, #57).
 
 ## [0.7.0] - 2026-12-31
 
