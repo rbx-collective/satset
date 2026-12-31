@@ -384,7 +384,7 @@ def draw_relay_hatched_bar(ax, x, y, w, h, zorder=3, clipped=False):
 
 
 def draw_header(ax, renderer, version_label: str):
-    title_obj = ax.text(0.42, 0.44, "Satset Studio benchmarks", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
+    title_obj = ax.text(0.42, 0.44, "Satset Studio Benchmarks", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
     ver_x = title_bbox.x1 + 0.18
     ver_obj = ax.text(ver_x + 0.09, 0.44, version_label, fontfamily=MONO, fontsize=9.6, fontweight="bold", color="#FFFFFF", va="center", ha="left", zorder=4)

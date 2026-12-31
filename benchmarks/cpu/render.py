@@ -122,7 +122,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
     renderer = fig.canvas.get_renderer()
 
     variant = meta.get("payload_variant", "moving")
-    title = "Satset headless CPU and wire benchmarks"
+    title = "Satset Headless CPU and Wire Benchmarks"
     ver = f"v{meta['satset_version']}"
     title_obj = ax.text(0.40, 0.52, title, fontfamily=SANS, fontsize=22.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
@@ -167,7 +167,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
 
     rx0, rbw = 9.72, 3.45
     z_max = math.ceil(max(z_gm.values()) * 1.15)
-    ax.text(7.42, 1.90, "Zstd-1 wire geomean (1.00× = smallest)", fontfamily=SANS, fontsize=8.2, fontweight="bold", color=TEXT_MUTED, va="center", ha="left")
+    ax.text(7.42, 1.90, "Zstd-1 Wire Geomean (1.00× = smallest)", fontfamily=SANS, fontsize=8.2, fontweight="bold", color=TEXT_MUTED, va="center", ha="left")
     z_step = 2 if z_max <= 10 else (4 if z_max <= 24 else 6)
     for tk in range(0, z_max + 1, z_step):
         tx = rx0 + (tk / z_max) * rbw
