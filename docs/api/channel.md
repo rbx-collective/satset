@@ -30,6 +30,10 @@ type ChannelConfig = {
 
 **Client Only.** Registers a listener for state updates. Returns a `Connection` with `:Disconnect()` and `:disconnect()` methods. Subscribers are wrapped in `xpcall`.
 
+### `:onRemoved(callback: (entityId: number) -> ()): Connection`
+
+**Client Only.** Registers a listener that runs when a server destroy message deletes a known entity from client state. Returns a `Connection` with `:Disconnect()` and `:disconnect()` methods. Listeners are wrapped in `pcall`.
+
 ## Entity Object
 
 Returned by `:create()`. Represents a single stateful instance on the server.
@@ -48,4 +52,4 @@ Returns a dictionary containing the full current state.
 
 ### `:destroy()`
 
-Removes the entity and stops syncing it.
+Marks the entity dead and stops syncing it. If the entity was already flushed to clients, the next flush sends a 9-byte reliable destroy message (`mask == 0`) that deletes client state and notifies `:onRemoved()` listeners. Calling `:destroy()` again or calling `:set()` on a destroyed handle does nothing.
