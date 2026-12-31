@@ -12,9 +12,11 @@ local Types = require(script.Parent.Parent.Types)
 local IS_SERVER = RunService:IsServer()
 local FULL_MASK: number = 0xFFFFFFFF
 local DESTROY_MASK: number = 0
-local HEADER_SIZE = 9
+local HEADER_SIZE = 11 -- channelId u8, entityId u32, seq u16, mask u32
 local UNRELIABLE_MTU = 900
 local INITIAL_STAGING_SIZE = 1024
+local MAX_SERVER_TOMBSTONE_SEQ = 1024
+local MAX_CLIENT_TOMBSTONE_SEQ = 512
 
 export type ChannelConfig = {
 	name: string,
@@ -32,11 +34,18 @@ export type Entity = {
 
 export type Connection = CoreConnection.Connection
 
+type TransportConnection = {
+	Disconnect: (self: TransportConnection) -> (),
+}
+
 -- Channel consumes a small adapter instead of the full transport surface, so
 -- a host or a test can mount it over any send/receive pair.
 export type ChannelTransport = {
 	sendChannel: (reliable: boolean, payload: buffer) -> (),
-	onChannel: (reliable: boolean, callback: (payload: buffer) -> ()) -> any,
+	onChannel: (reliable: boolean, callback: (payload: buffer) -> ()) -> TransportConnection,
+	sendChannelToClient: ((reliable: boolean, player: Player, payload: buffer) -> ())?,
+	sendChannelReady: (() -> ())?,
+	onChannelReady: ((callback: (player: Player) -> ()) -> TransportConnection)?,
 }
 
 type ChannelSubscriber = (entityId: number, state: { [string]: any }) -> ()
@@ -67,6 +76,10 @@ type ChannelDef = {
 	resyncInterval: number,
 	entities: { [number]: EntityData },
 	pendingDestroys: { [number]: boolean },
+	entitySeq: { [number]: number },
+	serverTombRing: { number },
+	serverTombSlot: { [number]: number },
+	serverTombHead: number,
 	lastResync: number,
 	subscribers: { ChannelSubscriber },
 	dispatchDepth: number?,
@@ -74,6 +87,10 @@ type ChannelDef = {
 	removalSubscribers: { ChannelRemovalSubscriber },
 	removalDispatchState: CoreConnection.DispatchState,
 	clientState: { [number]: buffer },
+	clientSeq: { [number]: number },
+	clientTombRing: { number },
+	clientTombSlot: { [number]: number },
+	clientTombHead: number,
 	errorPrefix: string,
 	removalErrorPrefix: string,
 }
@@ -84,6 +101,19 @@ type Staging = {
 	cap: number,
 }
 
+-- hold connection handles for the library's lifetime so they cannot be GC'd while mounted
+type MountedState = {
+	send: ((reliable: boolean, payload: buffer) -> ())?,
+	sendToClient: ((reliable: boolean, player: Player, payload: buffer) -> ())?,
+	sendReady: (() -> ())?,
+	flush: any?,
+	reliableReceive: any?,
+	unreliableReceive: any?,
+	readyReceive: any?,
+	readySent: boolean?,
+	readyScheduled: boolean?,
+}
+
 local channelRegistry: { [number]: ChannelDef } = {}
 local channelsByName: { [string]: ChannelDef } = {}
 local nextChannelId = 1
@@ -92,6 +122,55 @@ local fieldScratchCap = 64
 local fieldScratch = buffer.create(fieldScratchCap)
 local reliableStaging: Staging = { buf = buffer.create(INITIAL_STAGING_SIZE), cursor = 0, cap = INITIAL_STAGING_SIZE }
 local unreliableStaging: Staging = { buf = buffer.create(INITIAL_STAGING_SIZE), cursor = 0, cap = INITIAL_STAGING_SIZE }
+local snapshotStaging: Staging = { buf = buffer.create(INITIAL_STAGING_SIZE), cursor = 0, cap = INITIAL_STAGING_SIZE }
+local hydratedPlayers: { [any]: boolean } = {}
+local mountedState: MountedState = {}
+
+local function nextSeq(def: ChannelDef, entityId: number): number
+	local seq = bit32.band((def.entitySeq[entityId] or 0) + 1, 0xFFFF)
+	def.entitySeq[entityId] = seq
+	return seq
+end
+
+local function isNewerSeq(seq: number, lastSeq: number): boolean
+	local diff = bit32.band(seq - lastSeq, 0xFFFF)
+	return diff > 0 and diff < 0x8000
+end
+
+local function recordServerTombstoneSeq(def: ChannelDef, entityId: number)
+	local head = (def.serverTombHead % MAX_SERVER_TOMBSTONE_SEQ) + 1
+	def.serverTombHead = head
+	local evictId = def.serverTombRing[head]
+	if
+		evictId ~= nil
+		and evictId ~= entityId
+		and def.serverTombSlot[evictId] == head
+		and def.entities[evictId] == nil
+		and not def.pendingDestroys[evictId]
+	then
+		def.entitySeq[evictId] = nil
+		def.serverTombSlot[evictId] = nil
+	end
+	def.serverTombRing[head] = entityId
+	def.serverTombSlot[entityId] = head
+end
+
+local function recordClientTombstoneSeq(def: ChannelDef, entityId: number)
+	local head = (def.clientTombHead % MAX_CLIENT_TOMBSTONE_SEQ) + 1
+	def.clientTombHead = head
+	local evictId = def.clientTombRing[head]
+	if
+		evictId ~= nil
+		and evictId ~= entityId
+		and def.clientTombSlot[evictId] == head
+		and def.clientState[evictId] == nil
+	then
+		def.clientSeq[evictId] = nil
+		def.clientTombSlot[evictId] = nil
+	end
+	def.clientTombRing[head] = entityId
+	def.clientTombSlot[entityId] = head
+end
 
 local function ensureScratch(size: number)
 	if size <= fieldScratchCap then
@@ -153,6 +232,20 @@ end
 
 local Channel = {}
 
+-- defer client-ready so synchronous defineChannel() calls after Satset.start() register first
+local function scheduleReady()
+	if IS_SERVER then
+		return
+	end
+	if mountedState.sendReady == nil or mountedState.readySent or mountedState.readyScheduled or channelCount == 0 then
+		return
+	end
+	if task and task.defer then
+		mountedState.readyScheduled = true
+		task.defer(Channel.requestSync)
+	end
+end
+
 function Channel.defineChannel(config: ChannelConfig): Channel
 	local compiled = SchemaCompiler.compile(config.schema)
 
@@ -165,7 +258,7 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 	local id = nextChannelId
 	nextChannelId += 1
 
-	local fieldBits = table.create(compiled.fieldCount)
+	local fieldBits: { number } = table.create(compiled.fieldCount)
 	local validFieldMask = 0
 	for i, field in compiled.fields do
 		local bit = bit32.lshift(1, field.index)
@@ -183,11 +276,19 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 		resyncInterval = config.resyncInterval or 5,
 		entities = {},
 		pendingDestroys = {},
+		entitySeq = {},
+		serverTombRing = {},
+		serverTombSlot = {},
+		serverTombHead = 0,
 		lastResync = 0,
 		subscribers = {},
 		removalSubscribers = {},
 		removalDispatchState = {},
 		clientState = {},
+		clientSeq = {},
+		clientTombRing = {},
+		clientTombSlot = {},
+		clientTombHead = 0,
 		errorPrefix = `[Satset] Channel '{config.name}' subscriber error: `,
 		removalErrorPrefix = `[Satset] Channel '{config.name}' removal subscriber error: `,
 	}
@@ -195,6 +296,10 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 	channelRegistry[id] = def
 	channelsByName[config.name] = def
 	channelCount += 1
+
+	if not IS_SERVER and Channel._isMounted() then
+		scheduleReady()
+	end
 
 	local self = {}
 
@@ -209,6 +314,7 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 				previous.alive = false
 			end
 			def.pendingDestroys[entityId] = nil
+			def.serverTombSlot[entityId] = nil
 
 			local stateSize = compiled.fixedSize :: number
 			local stateBuffer = buffer.create(stateSize)
@@ -350,12 +456,15 @@ function Channel.defineChannel(config: ChannelConfig): Channel
 end
 
 local function writeDestroy(def: ChannelDef, entityId: number)
+	local seq = nextSeq(def, entityId)
+	recordServerTombstoneSeq(def, entityId)
 	local cursor = reliableStaging.cursor
 	ensureCapacity(reliableStaging, cursor + HEADER_SIZE)
 	local b = reliableStaging.buf
 	buffer.writeu8(b, cursor, def.id)
 	buffer.writeu32(b, cursor + 1, entityId)
-	buffer.writeu32(b, cursor + 5, DESTROY_MASK)
+	buffer.writeu16(b, cursor + 5, seq)
+	buffer.writeu32(b, cursor + 7, DESTROY_MASK)
 	reliableStaging.cursor = cursor + HEADER_SIZE
 end
 
@@ -364,6 +473,7 @@ local function writeKeyframe(
 	isUnreliable: boolean,
 	def: ChannelDef,
 	entityData: EntityData,
+	seq: number,
 	emitUnreliable: (payload: buffer) -> ()
 )
 	local stateSize = def.compiled.fixedSize :: number
@@ -377,7 +487,8 @@ local function writeKeyframe(
 	local b = staging.buf
 	buffer.writeu8(b, cursor, def.id)
 	buffer.writeu32(b, cursor + 1, entityData.id)
-	buffer.writeu32(b, cursor + 5, FULL_MASK)
+	buffer.writeu16(b, cursor + 5, seq)
+	buffer.writeu32(b, cursor + 7, FULL_MASK)
 	buffer.copy(b, cursor + HEADER_SIZE, entityData.stateBuffer, 0, stateSize)
 	staging.cursor = cursor + recordSize
 end
@@ -387,6 +498,7 @@ local function writeDelta(
 	isUnreliable: boolean,
 	def: ChannelDef,
 	entityData: EntityData,
+	seq: number,
 	mask: number,
 	emitUnreliable: (payload: buffer) -> ()
 )
@@ -416,7 +528,8 @@ local function writeDelta(
 	local b = staging.buf
 	buffer.writeu8(b, cursor, def.id)
 	buffer.writeu32(b, cursor + 1, entityData.id)
-	buffer.writeu32(b, cursor + 5, mask)
+	buffer.writeu16(b, cursor + 5, seq)
+	buffer.writeu32(b, cursor + 7, mask)
 
 	if mask == def.validFieldMask then
 		buffer.copy(b, cursor + HEADER_SIZE, entityData.stateBuffer, 0, stateSize)
@@ -450,7 +563,7 @@ function Channel._applyUpdate(b: buffer)
 		end
 
 		local channelId = buffer.readu8(b, offset)
-		local mask = buffer.readu32(b, offset + 5)
+		local mask = buffer.readu32(b, offset + 7)
 
 		local def = channelRegistry[channelId]
 		if not def then
@@ -490,12 +603,25 @@ function Channel._applyUpdate(b: buffer)
 	while offset < bufLen do
 		local channelId = buffer.readu8(b, offset)
 		local entityId = buffer.readu32(b, offset + 1)
-		local mask = buffer.readu32(b, offset + 5)
+		local seq = buffer.readu16(b, offset + 5)
+		local mask = buffer.readu32(b, offset + 7)
 		offset += HEADER_SIZE
 
 		local def = channelRegistry[channelId] :: ChannelDef
+		local lastSeq = def.clientSeq[entityId]
 
 		if mask == DESTROY_MASK then
+			if lastSeq ~= nil and not isNewerSeq(seq, lastSeq) then
+				continue
+			end
+			-- unreliable channels keep bounded tombstone seqs so late packets cannot resurrect dead entities
+			if def.unreliable then
+				def.clientSeq[entityId] = seq
+				recordClientTombstoneSeq(def, entityId)
+			else
+				def.clientSeq[entityId] = nil
+				def.clientTombSlot[entityId] = nil
+			end
 			if def.clientState[entityId] ~= nil then
 				def.clientState[entityId] = nil
 				if #def.removalSubscribers > 0 then
@@ -511,16 +637,39 @@ function Channel._applyUpdate(b: buffer)
 		end
 
 		local stateSize = def.compiled.fixedSize :: number
-		local clientBuf = def.clientState[entityId]
-		if not clientBuf then
-			clientBuf = buffer.create(stateSize)
-			def.clientState[entityId] = clientBuf
-		end
-
 		if mask == FULL_MASK then
+			if lastSeq ~= nil and not isNewerSeq(seq, lastSeq) then
+				offset += stateSize
+				continue
+			end
+			local clientBuf = def.clientState[entityId]
+			if not clientBuf then
+				clientBuf = buffer.create(stateSize)
+				def.clientState[entityId] = clientBuf
+			end
 			buffer.copy(clientBuf, 0, b, offset, stateSize)
 			offset += stateSize
+			def.clientSeq[entityId] = seq
+			def.clientTombSlot[entityId] = nil
+			if #def.subscribers > 0 then
+				local state = {}
+				for _, field in def.compiled.fields do
+					state[field.name] = field.type.read(clientBuf, field.offset)
+				end
+				CoreConnection.dispatch(def.subscribers, def, def.errorPrefix, entityId, state)
+			end
 		else
+			local clientBuf = def.clientState[entityId]
+			-- ignore deltas without an initial keyframe and stale/duplicate seqs per-record
+			if not clientBuf or (lastSeq ~= nil and not isNewerSeq(seq, lastSeq)) then
+				local fieldBits = def.fieldBits
+				for i, field in def.compiled.fields do
+					if bit32.band(mask, fieldBits[i]) ~= 0 then
+						offset += field.type.size
+					end
+				end
+				continue
+			end
 			local fieldBits = def.fieldBits
 			for i, field in def.compiled.fields do
 				if bit32.band(mask, fieldBits[i]) ~= 0 then
@@ -529,14 +678,14 @@ function Channel._applyUpdate(b: buffer)
 					offset += fieldSize
 				end
 			end
-		end
-
-		if #def.subscribers > 0 then
-			local state = {}
-			for _, field in def.compiled.fields do
-				state[field.name] = field.type.read(clientBuf, field.offset)
+			def.clientSeq[entityId] = seq
+			if #def.subscribers > 0 then
+				local state = {}
+				for _, field in def.compiled.fields do
+					state[field.name] = field.type.read(clientBuf, field.offset)
+				end
+				CoreConnection.dispatch(def.subscribers, def, def.errorPrefix, entityId, state)
 			end
-			CoreConnection.dispatch(def.subscribers, def, def.errorPrefix, entityId, state)
 		end
 	end
 end
@@ -568,11 +717,13 @@ local function flushLanes(emitReliable: (payload: buffer) -> (), emitUnreliable:
 
 			local mask = entityData.dirtyMask
 			if isResyncFrame or mask == FULL_MASK then
-				writeKeyframe(staging, isUnreliable, def, entityData, emitUnreliable)
+				local seq = nextSeq(def, entityData.id)
+				writeKeyframe(staging, isUnreliable, def, entityData, seq, emitUnreliable)
 				entityData.dirtyMask = 0
 				entityData.synced = true
 			elseif mask ~= 0 then
-				writeDelta(staging, isUnreliable, def, entityData, mask, emitUnreliable)
+				local seq = nextSeq(def, entityData.id)
+				writeDelta(staging, isUnreliable, def, entityData, seq, mask, emitUnreliable)
 				entityData.dirtyMask = 0
 				entityData.synced = true
 			end
@@ -600,19 +751,71 @@ function Channel._flush(): { buffer }
 	return results
 end
 
+-- [ Hydration ]
+
+function Channel.syncPlayer(player: any)
+	if not IS_SERVER or channelCount == 0 or player == nil then
+		return
+	end
+	if typeof(player) == "Instance" and player.Parent == nil then
+		return
+	end
+	local sendToClient = mountedState.sendToClient
+	if not sendToClient then
+		return
+	end
+
+	-- send one snapshot buffer per channel so an unloaded channel cannot drop defined ones in pass 1
+	for _, def in channelRegistry do
+		snapshotStaging.cursor = 0
+		local stateSize = def.compiled.fixedSize :: number
+		local recordSize = HEADER_SIZE + stateSize
+		for _, entityData in def.entities do
+			if not entityData.alive or not entityData.synced then
+				continue
+			end
+			local cursor = snapshotStaging.cursor
+			ensureCapacity(snapshotStaging, cursor + recordSize)
+			local b = snapshotStaging.buf
+			local seq = def.entitySeq[entityData.id] or 1
+			buffer.writeu8(b, cursor, def.id)
+			buffer.writeu32(b, cursor + 1, entityData.id)
+			buffer.writeu16(b, cursor + 5, seq)
+			buffer.writeu32(b, cursor + 7, FULL_MASK)
+			buffer.copy(b, cursor + HEADER_SIZE, entityData.stateBuffer, 0, stateSize)
+			snapshotStaging.cursor = cursor + recordSize
+		end
+
+		local size = snapshotStaging.cursor
+		if size > 0 then
+			local out = buffer.create(size)
+			buffer.copy(out, 0, snapshotStaging.buf, 0, size)
+			snapshotStaging.cursor = 0
+			sendToClient(true, player, out)
+		end
+	end
+end
+
+function Channel.removePlayer(player: any)
+	if not IS_SERVER then
+		return
+	end
+	hydratedPlayers[player] = nil
+end
+
+function Channel.requestSync()
+	if IS_SERVER or mountedState.readySent then
+		return
+	end
+	local sendReady = mountedState.sendReady
+	if not sendReady then
+		return
+	end
+	mountedState.readySent = true
+	sendReady()
+end
+
 -- [ Mounting ]
-
--- One record for the mounted hooks; the read inside Channel.mount() is the
--- idempotency check, and the fields hold the transport handles for the
--- library's lifetime so they cannot be collected while still connected.
-type MountedState = {
-	send: ((reliable: boolean, payload: buffer) -> ())?,
-	flush: any?,
-	reliableReceive: any?,
-	unreliableReceive: any?,
-}
-
-local mountedState: MountedState = {}
 
 local function emitReliableMounted(payload: buffer)
 	local send = mountedState.send
@@ -646,19 +849,51 @@ function Channel._isMounted(): boolean
 end
 
 --[[ Mounts channel syncing onto a transport adapter, once. Server side
-	installs the flush step; client side subscribes to both channel remotes
-	and drops payloads that are not buffers before they reach the decoder. ]]
+	installs the flush step and optional client-ready handler; client side
+	subscribes to both channel remotes and drops payloads that are not buffers
+	before they reach the decoder. ]]
 function Channel.mount(transport: ChannelTransport)
 	assert(type(transport) == "table", "[Satset] Channel.mount() needs a transport")
 	assert(type(transport.sendChannel) == "function", "[Satset] Channel.mount() transport is missing sendChannel()")
 	assert(type(transport.onChannel) == "function", "[Satset] Channel.mount() transport is missing onChannel()")
+	if transport.sendChannelToClient ~= nil then
+		assert(
+			type(transport.sendChannelToClient) == "function",
+			"[Satset] Channel.mount() transport.sendChannelToClient must be a function"
+		)
+	end
+	if transport.sendChannelReady ~= nil then
+		assert(
+			type(transport.sendChannelReady) == "function",
+			"[Satset] Channel.mount() transport.sendChannelReady must be a function"
+		)
+	end
+	if transport.onChannelReady ~= nil then
+		assert(
+			type(transport.onChannelReady) == "function",
+			"[Satset] Channel.mount() transport.onChannelReady must be a function"
+		)
+	end
 	if Channel._isMounted() then
 		return
 	end
 
 	if IS_SERVER then
 		mountedState.send = transport.sendChannel
+		mountedState.sendToClient = transport.sendChannelToClient
 		mountedState.flush = RunService.PostSimulation:Connect(flushMountedChannels)
+		if transport.onChannelReady then
+			mountedState.readyReceive = transport.onChannelReady(function(player: any)
+				if player == nil or hydratedPlayers[player] then
+					return
+				end
+				if typeof(player) == "Instance" and player.Parent == nil then
+					return
+				end
+				hydratedPlayers[player] = true
+				Channel.syncPlayer(player)
+			end)
+		end
 	else
 		local function receiveUpdate(payload: any)
 			if typeof(payload) == "buffer" then
@@ -666,8 +901,10 @@ function Channel.mount(transport: ChannelTransport)
 			end
 		end
 
+		mountedState.sendReady = transport.sendChannelReady
 		mountedState.reliableReceive = transport.onChannel(true, receiveUpdate)
 		mountedState.unreliableReceive = transport.onChannel(false, receiveUpdate)
+		scheduleReady()
 	end
 end
 

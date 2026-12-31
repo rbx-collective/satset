@@ -15,6 +15,9 @@ export type Transport = {
 export type ChannelTransport = {
 	sendChannel: (reliable: boolean, payload: buffer) -> (),
 	onChannel: (reliable: boolean, callback: (payload: buffer) -> ()) -> Connection,
+	sendChannelToClient: ((reliable: boolean, player: Player, payload: buffer) -> ())?,
+	sendChannelReady: (() -> ())?,
+	onChannelReady: ((callback: (player: Player) -> ()) -> Connection)?,
 }
 
 local REQUIRED_METHODS = {
@@ -28,6 +31,12 @@ local REQUIRED_METHODS = {
 local REQUIRED_CHANNEL_METHODS = {
 	"sendChannel",
 	"onChannel",
+}
+
+local OPTIONAL_CHANNEL_METHODS = {
+	"sendChannelToClient",
+	"sendChannelReady",
+	"onChannelReady",
 }
 
 local Transport = {}
@@ -47,6 +56,13 @@ function Transport.assertValidChannel(candidate: any): ChannelTransport
 
 	for _, methodName in REQUIRED_CHANNEL_METHODS do
 		assert(type(candidate[methodName]) == "function", `[Satset] channelTransport is missing {methodName}()`)
+	end
+
+	for _, methodName in OPTIONAL_CHANNEL_METHODS do
+		local fn = candidate[methodName]
+		if fn ~= nil then
+			assert(type(fn) == "function", `[Satset] channelTransport.{methodName} must be a function`)
+		end
 	end
 
 	return candidate :: ChannelTransport
