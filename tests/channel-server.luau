@@ -2,8 +2,10 @@
 -- The Flush should go through exactly one send per dirty frame, stay keyed to
 -- the channel's reliability flag, and leave nothing behind when unmounted.
 
+local roblox = require("@lune/roblox")
 local origRequire = require
 local env = getfenv(0) :: any
+env.Vector3 = roblox.Vector3
 
 local flushCallbacks: { () -> () } = {}
 
@@ -158,11 +160,66 @@ assert(buffer.readu8(speedFrame.payload, 9) == 25, "speed keyframe state mismatc
 
 assert(network:getStats().broadcastSends == 3, "the mock transport missed the sends")
 
-local function sendsFor(startIdx: number, channelId: number): { { reliable: any, payload: buffer } }
+local function parseBatch(payload: buffer): { { channelId: number, entityId: number, mask: number, data: buffer } }
+	local reg = Channel._getRegistry()
+	local out = {}
+	local offset = 0
+	local totalLen = buffer.len(payload)
+	while offset < totalLen do
+		local channelId = buffer.readu8(payload, offset)
+		local entityId = buffer.readu32(payload, offset + 1)
+		local mask = buffer.readu32(payload, offset + 5)
+		offset += 9
+		local def = reg[channelId]
+		assert(def ~= nil, `batch contained unknown channel {channelId}`)
+
+		local payloadSize = 0
+		if mask == 0 then
+			payloadSize = 0
+		elseif mask == 0xFFFFFFFF then
+			payloadSize = def.compiled.fixedSize :: number
+		else
+			for i, field in def.compiled.fields do
+				if bit32.band(mask, def.fieldBits[i]) ~= 0 then
+					payloadSize += field.type.size
+				end
+			end
+		end
+
+		local data = buffer.create(payloadSize)
+		if payloadSize > 0 then
+			buffer.copy(data, 0, payload, offset, payloadSize)
+		end
+		offset += payloadSize
+
+		table.insert(out, {
+			channelId = channelId,
+			entityId = entityId,
+			mask = mask,
+			data = data,
+		})
+	end
+	assert(offset == totalLen, "batch ended mid-record")
+	return out
+end
+
+local function sendsFor(
+	startIdx: number,
+	channelId: number
+): { { reliable: any, entityId: number, mask: number, data: buffer, payload: buffer } }
 	local out = {}
 	for i = startIdx, #sends do
-		if buffer.readu8(sends[i].payload, 0) == channelId then
-			table.insert(out, sends[i])
+		local send = sends[i]
+		for _, rec in parseBatch(send.payload) do
+			if rec.channelId == channelId then
+				table.insert(out, {
+					reliable = send.reliable,
+					entityId = rec.entityId,
+					mask = rec.mask,
+					data = rec.data,
+					payload = send.payload,
+				})
+			end
 		end
 	end
 	return out
@@ -175,12 +232,12 @@ healthEntity:destroy() -- second destroy is a no-op
 healthEntity:set("hp", 11) -- set on dead handle does nothing
 runFlushStep()
 local relDestroys = sendsFor(start, 1)
-assert(#relDestroys == 1, `expected 1 send for Health after reliable destroy, got {#relDestroys}`)
+assert(#relDestroys == 1, `expected 1 record for Health after reliable destroy, got {#relDestroys}`)
 local relDestroy = relDestroys[1]
 assert(relDestroy.reliable == true, "reliable destroy took the wrong route")
 assert(buffer.len(relDestroy.payload) == 9, "destroy tombstone length must be 9 bytes")
-assert(buffer.readu32(relDestroy.payload, 1) == 7, "destroy entity id mismatch")
-assert(buffer.readu32(relDestroy.payload, 5) == 0, "destroy mask must be 0")
+assert(relDestroy.entityId == 7, "destroy entity id mismatch")
+assert(relDestroy.mask == 0, "destroy mask must be 0")
 
 -- clean frame after destroy emits nothing for Health
 start = #sends + 1
@@ -205,11 +262,11 @@ start = #sends + 1
 unrelEntity:destroy()
 runFlushStep()
 local unrelDestroys = sendsFor(start, 3)
-assert(#unrelDestroys == 1, `expected 1 send after unreliable destroy, got {#unrelDestroys}`)
+assert(#unrelDestroys == 1, `expected 1 record after unreliable destroy, got {#unrelDestroys}`)
 assert(unrelDestroys[1].reliable == true, "unreliable channel destroy tombstone did not force reliable lane")
 assert(buffer.len(unrelDestroys[1].payload) == 9, "unreliable destroy tombstone length must be 9 bytes")
-assert(buffer.readu32(unrelDestroys[1].payload, 1) == 200, "unreliable destroy entity id mismatch")
-assert(buffer.readu32(unrelDestroys[1].payload, 5) == 0, "unreliable destroy mask must be 0")
+assert(unrelDestroys[1].entityId == 200, "unreliable destroy entity id mismatch")
+assert(unrelDestroys[1].mask == 0, "unreliable destroy mask must be 0")
 
 -- create then destroy before first flush sends nothing
 start = #sends + 1
@@ -223,16 +280,16 @@ start = #sends + 1
 local reused = Health:create(302, { hp = 10 })
 runFlushStep()
 local r1 = sendsFor(start, 1)
-assert(#r1 == 1 and buffer.readu32(r1[1].payload, 5) == 0xFFFFFFFF, "expected initial keyframe for 302")
+assert(#r1 == 1 and r1[1].mask == 0xFFFFFFFF, "expected initial keyframe for 302")
 start = #sends + 1
 reused:destroy()
 local reused2 = Health:create(302, { hp = 42 })
 runFlushStep()
 local r2 = sendsFor(start, 1)
 assert(#r2 == 1, "recreate in same frame did not emit keyframe")
-assert(buffer.readu32(r2[1].payload, 1) == 302, "recreate entity id mismatch")
-assert(buffer.readu32(r2[1].payload, 5) == 0xFFFFFFFF, "recreate did not emit full keyframe")
-assert(buffer.readu8(r2[1].payload, 9) == 42, "recreate payload mismatch")
+assert(r2[1].entityId == 302, "recreate entity id mismatch")
+assert(r2[1].mask == 0xFFFFFFFF, "recreate did not emit full keyframe")
+assert(buffer.readu8(r2[1].data, 0) == 42, "recreate payload mismatch")
 
 -- destroy -> recreate -> destroy before flush still flushes tombstone
 start = #sends + 1
@@ -242,8 +299,8 @@ reused3:destroy()
 runFlushStep()
 local r3 = sendsFor(start, 1)
 assert(#r3 == 1, "destroy-recreate-destroy before flush dropped tombstone")
-assert(buffer.readu32(r3[1].payload, 1) == 302, "tombstone entity id mismatch")
-assert(buffer.readu32(r3[1].payload, 5) == 0, "destroy-recreate-destroy did not emit tombstone")
+assert(r3[1].entityId == 302, "tombstone entity id mismatch")
+assert(r3[1].mask == 0, "destroy-recreate-destroy did not emit tombstone")
 
 -- overwriting same id makes old handle dead; killing new handle still flushes tombstone
 start = #sends + 1
@@ -256,17 +313,186 @@ oldHandle:destroy()
 runFlushStep()
 local r4 = sendsFor(start, 1)
 assert(#r4 == 1, "oldHandle destroy killed overwritten entity")
-assert(buffer.readu32(r4[1].payload, 1) == 303, "overwrite entity id mismatch")
-assert(buffer.readu32(r4[1].payload, 5) == 0xFFFFFFFF, "overwrite did not send keyframe")
-assert(buffer.readu8(r4[1].payload, 9) == 88, "overwrite payload mismatch")
+assert(r4[1].entityId == 303, "overwrite entity id mismatch")
+assert(r4[1].mask == 0xFFFFFFFF, "overwrite did not send keyframe")
+assert(buffer.readu8(r4[1].data, 0) == 88, "overwrite payload mismatch")
 start = #sends + 1
 newHandle:destroy()
 runFlushStep()
 local r5 = sendsFor(start, 1)
 assert(#r5 == 1, "newHandle destroy did not emit tombstone")
+assert(r5[1].entityId == 303 and r5[1].mask == 0, "newHandle tombstone mismatch")
+
+-- #56: 100 reliable creates in one frame pack into one reliable send
+start = #sends + 1
+local relBatch = {}
+for i = 1, 100 do
+	relBatch[i] = Health:create(1000 + i, { hp = i % 255 })
+end
+runFlushStep()
+local relBatchSends = 0
+for i = start, #sends do
+	if sends[i].reliable then
+		relBatchSends += 1
+	end
+end
+assert(relBatchSends == 1, `expected 1 batched reliable send for 100 creates, got {relBatchSends}`)
+assert(#sendsFor(start, 1) == 100, `expected 100 packed Health records, got {#sendsFor(start, 1)}`)
+
+-- #56: 100 unreliable updates > 900 B split into <= 900 B chunks
+local UnrelBatch: any = Channel.defineChannel({
+	name = "ServerUnrelBatch",
+	schema = {
+		hp = Types.u8,
+		x = Types.f32,
+	},
+	unreliable = true,
+	resyncInterval = math.huge,
+})
+for i = 1, 100 do
+	UnrelBatch:create(2000 + i, { hp = 50, x = i * 1.0 })
+end
+-- wait out Speed resync by setting it huge? No, just filter channel 4 and check unreliable send sizes!
+start = #sends + 1
+runFlushStep()
+local unrelChunkCount = 0
+local maxUnrelLen = 0
+for i = start, #sends do
+	if not sends[i].reliable then
+		unrelChunkCount += 1
+		local len = buffer.len(sends[i].payload)
+		if len > maxUnrelLen then
+			maxUnrelLen = len
+		end
+	end
+end
+assert(unrelChunkCount == 2, `expected 2 unreliable chunks for 1400 B + 10 B Speed, got {unrelChunkCount}`)
+assert(maxUnrelLen <= 900, `unreliable chunk exceeded 900 B MTU: {maxUnrelLen}`)
+assert(#sendsFor(start, 4) == 100, `expected 100 unreliable records across chunks, got {#sendsFor(start, 4)}`)
+
+-- #56: byte-level no-op skip for u8, f32, Vector3 (12 B), f16 ties, and NaN bit patterns
+local rawF32: Types.Type<number> = {
+	read = buffer.readf32,
+	write = buffer.writef32,
+	size = 4,
+	getSize = function()
+		return 4
+	end,
+	isFixed = true,
+}
+local NoopCh: any = Channel.defineChannel({
+	name = "ServerNoop",
+	schema = {
+		hp = Types.u8,
+		x = Types.f32,
+		raw = rawF32,
+		pos = Types.Vector3,
+		half = Types.f16,
+	},
+	unreliable = false,
+	resyncInterval = math.huge,
+})
+local noopEnt = NoopCh:create(3000, {
+	hp = 10,
+	x = 0,
+	raw = 0 / 0,
+	pos = Vector3.new(1, 2, 3),
+	half = 1.0,
+})
+runFlushStep() -- flush initial keyframe
+
+start = #sends + 1
+noopEnt:set("hp", 10)
+noopEnt:set("x", 0)
+noopEnt:set("x", 0 / 0) -- Types.f32 sanitizes NaN to 0, so encoded bytes match
+noopEnt:set("raw", 0 / 0) -- raw IEEE NaN bytes match previous raw NaN bytes
+noopEnt:set("pos", Vector3.new(1, 2, 3))
+noopEnt:set("half", 1.0001) -- quantizes to the same f16 bits as 1.0
+runFlushStep()
+assert(#sendsFor(start, 5) == 0, "identical writes, f16 tie, or NaN tie emitted bytes")
+
+-- real change still emits
+start = #sends + 1
+noopEnt:set("pos", Vector3.new(1, 2, 4))
+runFlushStep()
+local posDelta = sendsFor(start, 5)
 assert(
-	buffer.readu32(r5[1].payload, 1) == 303 and buffer.readu32(r5[1].payload, 5) == 0,
-	"newHandle tombstone mismatch"
+	#posDelta == 1 and posDelta[1].mask == bit32.lshift(1, Channel._getRegistry()[5].compiled.fieldsByName.pos.index),
+	"Vector3 change did not emit"
 )
+
+-- cross-channel reliable batch: unreliable destroy + reliable delta share 1 send
+local crossUnrel = UnrelCh:create(400, { val = 10 })
+local crossRel = Health:create(401, { hp = 50 })
+runFlushStep()
+
+start = #sends + 1
+crossUnrel:destroy()
+crossRel:set("hp", 75)
+runFlushStep()
+local crossRelSends = 0
+local crossPayload: buffer? = nil
+for i = start, #sends do
+	if sends[i].reliable then
+		crossRelSends += 1
+		crossPayload = sends[i].payload
+	end
+end
+assert(crossRelSends == 1 and crossPayload ~= nil, `expected 1 cross-channel reliable send, got {crossRelSends}`)
+local crossRecords = parseBatch(crossPayload :: buffer)
+assert(#crossRecords == 2, `expected 2 records in cross-channel reliable batch, got {#crossRecords}`)
+local sawDestroy400 = false
+local sawDelta401 = false
+for _, rec in crossRecords do
+	if rec.channelId == 3 and rec.entityId == 400 and rec.mask == 0 then
+		sawDestroy400 = true
+	elseif rec.channelId == 1 and rec.entityId == 401 and rec.mask == 1 and buffer.readu8(rec.data, 0) == 75 then
+		sawDelta401 = true
+	end
+end
+assert(sawDestroy400 and sawDelta401, "cross-channel reliable batch missing destroy or delta record")
+
+-- oversized single unreliable record (> 900 B) splits cleanly with no drop or loop
+local bigType: Types.Type<number> = {
+	read = buffer.readu8,
+	write = buffer.writeu8,
+	size = 950,
+	getSize = function()
+		return 950
+	end,
+	isFixed = true,
+}
+local BigUnrelCh: any = Channel.defineChannel({
+	name = "ServerBigUnrel",
+	schema = { payload = bigType },
+	unreliable = true,
+	resyncInterval = math.huge,
+})
+BigUnrelCh:create(5001, { payload = 11 })
+BigUnrelCh:create(5002, { payload = 22 })
+start = #sends + 1
+runFlushStep()
+local bigSends = {}
+for i = start, #sends do
+	if not sends[i].reliable then
+		for _, rec in parseBatch(sends[i].payload) do
+			if rec.channelId == 6 then
+				table.insert(bigSends, { len = buffer.len(sends[i].payload), rec = rec })
+			end
+		end
+	end
+end
+assert(#bigSends == 2, `expected 2 oversized unreliable sends, got {#bigSends}`)
+assert(bigSends[1].len == 959 and bigSends[2].len == 959, "oversized unreliable records did not split to 959 B each")
+local seenBigValues = {
+	[bigSends[1].rec.entityId] = buffer.readu8(bigSends[1].rec.data, 0),
+	[bigSends[2].rec.entityId] = buffer.readu8(bigSends[2].rec.data, 0),
+}
+assert(seenBigValues[5001] == 11 and seenBigValues[5002] == 22, "oversized unreliable record payloads mismatch")
+
+-- idle _flush() emits 0 buffers once Speed stops forcing resync every frame
+Channel._getRegistry()[2].resyncInterval = math.huge
+runFlushStep()
+assert(#Channel._flush() == 0, "idle _flush() emitted buffers when all channels are clean")
 
 print("channel server mount tests passed")

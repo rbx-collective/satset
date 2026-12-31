@@ -220,4 +220,158 @@ assert(subHits == 1, "subConn disconnected during onRemoved still ran")
 remErrConn:Disconnect()
 remAfterErrConn:Disconnect()
 
+-- #56: multi-record batch [keyframe, delta, destroy] in one buffer
+local function concatBuffers(parts: { buffer }): buffer
+	local total = 0
+	for _, p in parts do
+		total += buffer.len(p)
+	end
+	local out = buffer.create(total)
+	local cursor = 0
+	for _, p in parts do
+		local n = buffer.len(p)
+		buffer.copy(out, cursor, p, 0, n)
+		cursor += n
+	end
+	return out
+end
+
+local batchUpdates: { { entityId: number, hp: number } } = {}
+local batchRemoved: { number } = {}
+local bSub = ClientHealth:subscribe(function(id: number, state: { [string]: any })
+	table.insert(batchUpdates, { entityId = id, hp = state.hp })
+end)
+local bRem = ClientHealth:onRemoved(function(id: number)
+	table.insert(batchRemoved, id)
+end)
+
+serverSend(
+	true,
+	concatBuffers({
+		frame(700, 0xFFFFFFFF, 40),
+		frame(700, 1, 55),
+		destroyFrame(1, 700),
+	})
+)
+assert(#batchUpdates == 2, `expected 2 batch updates, got {#batchUpdates}`)
+assert(batchUpdates[1].entityId == 700 and batchUpdates[1].hp == 40, "batch keyframe mismatch")
+assert(batchUpdates[2].entityId == 700 and batchUpdates[2].hp == 55, "batch delta mismatch")
+assert(#batchRemoved == 1 and batchRemoved[1] == 700, "batch destroy did not fire onRemoved")
+assert(clientDef.clientState[700] == nil, "batch destroy left clientState behind")
+
+-- #56: atomic pass-1 rejection drops whole batch with zero state changes or callbacks
+serverSend(true, frame(701, 0xFFFFFFFF, 10))
+local beforeUpdates = #batchUpdates
+local beforeRemoved = #batchRemoved
+
+-- truncated tail after valid delta
+serverSend(
+	true,
+	concatBuffers({
+		frame(701, 1, 99),
+		buffer.create(5),
+	})
+)
+-- invalid mask bit 0x2 on 1-field schema after valid update + destroy
+serverSend(
+	true,
+	concatBuffers({
+		frame(701, 1, 88),
+		destroyFrame(1, 701),
+		frame(702, 2, 12),
+	})
+)
+-- trailing garbage byte after valid record
+serverSend(
+	true,
+	concatBuffers({
+		frame(701, 1, 77),
+		buffer.create(1),
+	})
+)
+
+assert(#batchUpdates == beforeUpdates, "corrupt multi-record batch fired subscribe")
+assert(#batchRemoved == beforeRemoved, "corrupt multi-record batch fired onRemoved")
+assert(clientDef.clientState[701] ~= nil, "corrupt multi-record batch cleared live clientState")
+assert(buffer.readu8(clientDef.clientState[701], 0) == 10, "corrupt multi-record batch mutated clientState")
+
+-- cross-channel batch [ch2 keyframe, ch1 delta, ch2 destroy] in one buffer
+local ClientUnrel: any = Channel.defineChannel({
+	name = "ClientUnrel",
+	schema = { val = Types.u8 },
+	unreliable = true,
+})
+local unrelDef = Channel._getRegistry()[2]
+local unrelUpdates: { { entityId: number, val: number } } = {}
+local unrelRemoved: { number } = {}
+local uSub = ClientUnrel:subscribe(function(id: number, state: { [string]: any })
+	table.insert(unrelUpdates, { entityId = id, val = state.val })
+end)
+local uRem = ClientUnrel:onRemoved(function(id: number)
+	table.insert(unrelRemoved, id)
+end)
+
+local function frameCh2(entityId: number, mask: number, val: number): buffer
+	local b = buffer.create(10)
+	buffer.writeu8(b, 0, 2)
+	buffer.writeu32(b, 1, entityId)
+	buffer.writeu32(b, 5, mask)
+	buffer.writeu8(b, 9, val)
+	return b
+end
+
+serverSend(
+	true,
+	concatBuffers({
+		frameCh2(800, 0xFFFFFFFF, 33),
+		frame(701, 1, 22),
+		destroyFrame(2, 800),
+	})
+)
+assert(
+	#unrelUpdates == 1 and unrelUpdates[1].entityId == 800 and unrelUpdates[1].val == 33,
+	"cross-ch2 keyframe mismatch"
+)
+assert(#unrelRemoved == 1 and unrelRemoved[1] == 800, "cross-ch2 destroy did not fire onRemoved")
+assert(unrelDef.clientState[800] == nil, "cross-ch2 destroy left clientState behind")
+assert(batchUpdates[#batchUpdates].entityId == 701 and batchUpdates[#batchUpdates].hp == 22, "cross-ch1 delta mismatch")
+
+-- exact 9-byte bad-mask record (0 payload bytes, invalid bit 0x2) rejects batch atomically
+local function badMaskRecord(channelId: number, entityId: number, mask: number): buffer
+	local b = buffer.create(9)
+	buffer.writeu8(b, 0, channelId)
+	buffer.writeu32(b, 1, entityId)
+	buffer.writeu32(b, 5, mask)
+	return b
+end
+
+local beforeCh1Updates = #batchUpdates
+local beforeCh1Removed = #batchRemoved
+local beforeCh2Updates = #unrelUpdates
+local beforeCh2Removed = #unrelRemoved
+
+serverSend(
+	true,
+	concatBuffers({
+		frame(701, 1, 99),
+		badMaskRecord(1, 702, 2),
+	})
+)
+serverSend(
+	true,
+	concatBuffers({
+		frame(701, 1, 99),
+		badMaskRecord(2, 801, 2),
+	})
+)
+assert(#batchUpdates == beforeCh1Updates and #batchRemoved == beforeCh1Removed, "9-byte bad-mask fired ch1 callbacks")
+assert(#unrelUpdates == beforeCh2Updates and #unrelRemoved == beforeCh2Removed, "9-byte bad-mask fired ch2 callbacks")
+assert(buffer.readu8(clientDef.clientState[701], 0) == 22, "9-byte bad-mask mutated ch1 clientState")
+assert(unrelDef.clientState[801] == nil, "9-byte bad-mask mutated ch2 clientState")
+
+uSub:Disconnect()
+uRem:Disconnect()
+bSub:Disconnect()
+bRem:Disconnect()
+
 print("channel client mount tests passed")
