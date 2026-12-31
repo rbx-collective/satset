@@ -3,6 +3,7 @@
 local RunService = game:GetService("RunService")
 local IsServer = RunService:IsServer()
 
+local ClientSession = require(script.lib.ClientSession)
 local Relay = require(script.lib)
 local s = Relay.schema
 
@@ -19,8 +20,8 @@ local definition, definitionError = Relay.define({
 						s.struct(
 							s.field("id", s.u8()),
 							s.field("health", s.u8()),
-							s.field("position", s.Vector3F32(-2048, 2048)),
-							s.field("velocity", s.Vector3F32(-2048, 2048)),
+							s.field("position", s.quantizedVector3(-2048, 2048, 0.25)),
+							s.field("velocity", s.quantizedVector3(-2048, 2048, 0.25)),
 							s.field("name", s.string(32)),
 							s.field("isRunning", s.boolean()),
 							s.field("animation", s.u8()),
@@ -34,21 +35,6 @@ local definition, definitionError = Relay.define({
 	},
 })
 local Definition = assert(definition, definitionError and definitionError.message)
-
-local debugStats = {
-	clientSendCalls = 0,
-	clientRawBytes = 0,
-}
-
--- Mixed carries one struct per send: three outer header bytes plus 31 body bytes plus the
--- name bytes, where the name length holds a two-byte prefix. SingleValue is one u8 payload.
-local function sendBytesMixed(value: { [string]: any }): number
-	return 34 + #value.name
-end
-
-local function sendBytesSingleValue(_value: number): number
-	return 4
-end
 
 local Session: any
 local SessionEvents: { [string]: any }
@@ -77,12 +63,11 @@ else
 end
 
 local function resetDebugStats(): ()
-	debugStats.clientSendCalls = 0
-	debugStats.clientRawBytes = 0
+	ClientSession.resetDebugStats()
 end
 
 local function getDebugStats(): { [string]: number }
-	return { clientSendCalls = debugStats.clientSendCalls, clientRawBytes = debugStats.clientRawBytes }
+	return ClientSession.getDebugStats()
 end
 
 -- The rate counters are session totals across both relay cells, which is how the report
@@ -109,13 +94,11 @@ local function getServerDiagnostics(): { [string]: number }
 	}
 end
 
-local function wrap(name: string, sendBytes: ((any) -> number)?): { [string]: any }
+local function wrap(name: string): { [string]: any }
 	return {
 		fire = function(value)
 			local sent, sendFail = SessionEvents[name]:Send(value)
 			assert(sent, sendFail and sendFail.message)
-			debugStats.clientSendCalls += 1
-			debugStats.clientRawBytes += if sendBytes then sendBytes(value) else 0
 		end,
 		listen = function(callback)
 			-- Server handlers receive (Player, payload). A connect returns its own
@@ -128,13 +111,13 @@ local function wrap(name: string, sendBytes: ((any) -> number)?): { [string]: an
 		-- exposed here for benchmark runner
 		resetDebugStats = resetDebugStats,
 		getDebugStats = getDebugStats,
-		wireByteSource = "schema-estimate",
+		wireByteSource = "measured-buffer",
 	}
 end
 
 return {
-	Mixed = wrap("Mixed", sendBytesMixed),
-	SingleValue = wrap("SingleValue", sendBytesSingleValue),
+	Mixed = wrap("Mixed"),
+	SingleValue = wrap("SingleValue"),
 	-- exposed here for benchmark runner: relay's own refusal counters on the server side
 	getServerDiagnostics = getServerDiagnostics,
 }

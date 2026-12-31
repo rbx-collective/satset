@@ -29,6 +29,7 @@ for Name in Benches do
 		-- expose here for benchmarkrunner
 		resetDebugStats = NetRayAPI.resetDebugStats,
 		getDebugStats = NetRayAPI.getDebugStats,
+		wireByteSource = "measured-buffer",
 	}
 end
 

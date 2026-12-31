@@ -6,10 +6,9 @@ local groupSmokeTest = false
 local payloadVariant = "moving"
 local eventsPerFrame = 200
 local targetFrames = 600
--- Content-verification probe for the Strings moving loss: fingerprints every fired
--- payload client-side and every decoded payload server-side, then compares the two
--- after the run. Diagnostic only; official captures run with this off.
 local stringsContentCheck = false
+local validateAllPayloads = false
+local satsetDebugGc = false
 local selectedBenches = {
 	Booleans = true,
 	Entities = true,
@@ -67,6 +66,8 @@ return {
 	eventsPerFrame = eventsPerFrame,
 	targetFrames = targetFrames,
 	stringsContentCheck = stringsContentCheck,
+	validateAllPayloads = validateAllPayloads,
+	satsetDebugGc = satsetDebugGc,
 	selectedBenches = selectedBenches,
 	selectedTools = selectedTools,
 	skippedCases = skippedCases,

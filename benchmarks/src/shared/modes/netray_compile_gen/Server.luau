@@ -6,7 +6,7 @@
 -- Name: Server
 -- Purpose: Generated runtime for server networking
 -- Generated-by: NetRay-Compiler
--- Version: 0.2.0
+-- Version: 0.2.1
 
 local Types = require(script.Parent.Types)
 type u8 = typeof(Types.u8)
@@ -39,6 +39,11 @@ type Net_SingleValue_reliable_ServerEventCallback = typeof(Types.Net_SingleValue
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
+-- Roblox can collect the last reference to a connected Player, which would empty the weak tables below.
+local ConnectedPlayers = {}
+Players.PlayerAdded:Connect(function(player) ConnectedPlayers[player] = true end)
+Players.PlayerRemoving:Connect(function(player) ConnectedPlayers[player] = nil end)
+for _, player in Players:GetPlayers() do ConnectedPlayers[player] = true end
 
 local function FindOrCreateRemote(className, remoteName)
     local existing = ReplicatedStorage:FindFirstChild(remoteName)
@@ -65,7 +70,7 @@ end
 local MAX_BATCH_MESSAGES = math.huge
 local DEFAULT_ARENA_CAPACITY = 256
 local MaxBatchBytes = math.huge
-local MaxUnreliableBytes = math.huge
+local MaxUnreliableBytes = 900
 local MaxPollingMessages = math.huge
 local MaxDecodeWork = math.huge
 local LastErrorTime = -math.huge
@@ -83,8 +88,28 @@ local len = buffer.len
 local writeu8 = buffer.writeu8
 
 local readu8 = buffer.readu8
+local readu16 = buffer.readu16
+local readu32 = buffer.readu32
+local function readf16(payload, offset)
+    local bits = readu16(payload, offset)
+    local sign = if bit32.band(bits, 32768) ~= 0 then -1 else 1
+    local exp = bit32.band(bit32.rshift(bits, 10), 31)
+    local mant = bit32.band(bits, 1023)
+    if exp == 0 then
+        if mant == 0 then
+            return sign * 0
+        end
+        return sign * (mant / 1024) * (2 ^ -14)
+    end
+    if exp == 31 then
+        if mant == 0 then
+            return sign * math.huge
+        end
+        return 0 / 0
+    end
+    return sign * (1 + mant / 1024) * (2 ^ (exp - 15))
+end
 
-local readf32 = buffer.readf32
 local readstring = buffer.readstring
 local band = bit32.band
 local bor = bit32.bor
@@ -185,10 +210,133 @@ local MAX_UNRELIABLE_ID = 0
 local MAX_FUNCTION_ID = 0
 local RELIABLE_DISPATCH = table.create(MAX_RELIABLE_ID)
 local UNRELIABLE_DISPATCH = table.create(MAX_UNRELIABLE_ID)
-local RELIABLE_SKIP = table.create(MAX_RELIABLE_ID)
-local UNRELIABLE_SKIP = table.create(MAX_UNRELIABLE_ID)
 local FUNCTION_DISPATCH = table.create(MAX_FUNCTION_ID)
 
+-- The first record of a new history also clears whatever the receiver still holds.
+local function __nr_newHistory()
+    return { values = {}, bytes = 0, count = 0, fresh = true }
+end
+
+-- Keyed events keep one baseline per first value, stored beside the event's ID.
+local function __nr_baselineId(id, source, offset, keyBytes)
+    if keyBytes == 1 then return id + 65536 * (1 + buffer.readu8(source, offset)) end
+    if keyBytes == 2 then return id + 65536 * (1 + buffer.readu16(source, offset)) end
+    return id + 65536 * (1 + buffer.readu32(source, offset))
+end
+
+local function __nr_commitFull(state, id, source, offset, length, reset)
+    if reset then state.values, state.bytes, state.count, state.fresh = {}, 0, 0, false end
+    if length > MaxBatchBytes then return end
+    local previous = state.values[id]
+    if previous == nil or buffer.len(previous) ~= length then
+        local count = state.count + (previous and 0 or 1)
+        local bytes = state.bytes - (previous and buffer.len(previous) or 0) + length
+        assert(bytes <= MaxBatchBytes, "Compression baseline budget exceeded")
+        assert(count <= 4096, "Compression baseline entry budget exceeded")
+        previous = buffer.create(length)
+        state.values[id], state.bytes, state.count = previous, bytes, count
+    end
+    buffer.copy(previous, 0, source, offset, length)
+end
+
+local function __nr_equalBytes(a, aOffset, b, bOffset, length)
+    local index = 0
+    while index + 4 <= length do
+        if buffer.readu32(a, aOffset + index) ~= buffer.readu32(b, bOffset + index) then return false end
+        index += 4
+    end
+    while index < length do
+        if buffer.readu8(a, aOffset + index) ~= buffer.readu8(b, bOffset + index) then return false end
+        index += 1
+    end
+    return true
+end
+
+-- Writes one record and returns the offset after it. The output needs room for a full record, its mode and a mask.
+local function __nr_compress(state, id, source, offset, length, event, output, at, stream)
+    local keyBytes = event and event.key or 0
+    if keyBytes > 0 then id = __nr_baselineId(id, source, offset, keyBytes) end
+    local previous = state.values[id]
+    local mode = stream
+    if previous and buffer.len(previous) == length then
+        local maskOffset = at + 1 + keyBytes
+        local finish
+        if event then
+            finish = event.delta(previous, source, offset, output, maskOffset)
+            if finish == maskOffset + event.mask then finish = maskOffset; mode += 1 else mode += 2 end
+        elseif __nr_equalBytes(previous, 0, source, offset, length) then
+            finish = maskOffset
+            mode += 1
+        else
+            buffer.copy(previous, 0, source, offset, length)
+        end
+        if finish and finish <= at + length then
+            buffer.writeu8(output, at, mode)
+            if keyBytes > 0 then buffer.copy(output, at + 1, source, offset, keyBytes) end
+            return finish
+        end
+        mode = stream
+    else
+        local reset = length <= MaxBatchBytes and (state.fresh or state.bytes - (previous and buffer.len(previous) or 0) + length > MaxBatchBytes or (not previous and state.count >= 4096))
+        __nr_commitFull(state, id, source, offset, length, reset)
+        if reset then mode += 3 end
+    end
+    buffer.writeu8(output, at, mode)
+    buffer.copy(output, at + 1, source, offset, length)
+    return at + 1 + length
+end
+
+-- Recipients of one record usually hold the same baseline buffer, so the record keeps the last result for the next one.
+-- Baselines are shared between players here and must be replaced, never changed.
+local function __nr_compressTarget(state, id, record, offset, length, event, output, at)
+    local body = record[1]
+    local baselineId = id
+    if event and event.key > 0 then baselineId = __nr_baselineId(id, body, offset, event.key) end
+    local previous = state.values[baselineId]
+    local known = previous and buffer.len(previous) == length
+    if known then
+        if record.previous == previous then
+            state.values[baselineId] = record.baseline
+            buffer.copy(output, at, record.encoded)
+            return at + buffer.len(record.encoded)
+        end
+        local own = buffer.create(length)
+        buffer.copy(own, 0, previous)
+        state.values[baselineId] = own
+    end
+    local finish = __nr_compress(state, id, body, offset, length, event, output, at, 0)
+    if known and buffer.readu8(output, at) == 1 then state.values[baselineId] = previous end
+    if record.shared then
+        if known then
+            local encoded = buffer.create(finish - at)
+            buffer.copy(encoded, 0, output, at, finish - at)
+            record.previous, record.encoded, record.baseline = previous, encoded, state.values[baselineId]
+        elseif state.values[baselineId] then
+            record.full = record.full or state.values[baselineId]
+            state.values[baselineId] = record.full
+        end
+    end
+    return finish
+end
+
+-- Returns the updated baseline, or nil when it is missing, then the offset after the record.
+local function __nr_decompress(state, id, payload, offset, event, mode)
+    local keyBytes = event and event.key or 0
+    if keyBytes > 0 then id = __nr_baselineId(id, payload, offset + 1, keyBytes) end
+    local previous = state.values[id]
+    offset += 1 + keyBytes
+    if mode == 1 then return previous, offset end
+    assert(mode == 2 and event, "Invalid compression mode")
+    return previous, event.apply(previous or event.scratch, payload, offset)
+end
+local CompressionEvents = {}
+
+CompressionEvents[1] = false
+CompressionEvents[2] = false
+CompressionEvents[3] = false
+CompressionEvents[4] = false
+CompressionEvents[5] = false
+CompressionEvents[6] = false
 local RELIABLE_ARENA_CAPACITY = 0
 local RELIABLE_ARENA = create(RELIABLE_ARENA_CAPACITY)
 local RELIABLE_CURSOR = 0
@@ -198,7 +346,6 @@ local RELIABLE_ENDS = {}
 local RELIABLE_IDS = {}
 local function FlushReliable()
     if RELIABLE_QUEUE_SIZE == 0 then return end
-    
     local outputSize = RELIABLE_CURSOR
     local index = 1
     while index <= RELIABLE_QUEUE_SIZE do
@@ -240,11 +387,11 @@ local function FlushReliable()
         end
         index = last + 1
     end
-    Reliable:FireAllClients(payloadToSend)
     RELIABLE_CURSOR = 0
     RELIABLE_QUEUE_SIZE = 0
     table.clear(RELIABLE_ENDS)
     table.clear(RELIABLE_IDS)
+    Reliable:FireAllClients(payloadToSend)
 end
 
 local UNRELIABLE_ARENA_CAPACITY = 0
@@ -256,7 +403,6 @@ local UNRELIABLE_ENDS = {}
 local UNRELIABLE_IDS = {}
 local function FlushUnreliable()
     if UNRELIABLE_QUEUE_SIZE == 0 then return end
-    
     local outputSize = UNRELIABLE_CURSOR
     local index = 1
     while index <= UNRELIABLE_QUEUE_SIZE do
@@ -298,78 +444,157 @@ local function FlushUnreliable()
         end
         index = last + 1
     end
-    Unreliable:FireAllClients(payloadToSend)
     UNRELIABLE_CURSOR = 0
     UNRELIABLE_QUEUE_SIZE = 0
     table.clear(UNRELIABLE_ENDS)
     table.clear(UNRELIABLE_IDS)
+    Unreliable:FireAllClients(payloadToSend)
 end
 
-local Targeted = {}
-local TargetedBytes = 0
-local TargetedCount = 0
-
-local function FlushTargeted()
-    local pending = Targeted
-    Targeted = {}
-    TargetedBytes, TargetedCount = 0, 0
+local RELIABLE_TARGETS = {}
+local RELIABLE_TARGET_IDS = {}
+local RELIABLE_TARGET_COUNT = 0
+local RELIABLE_TARGET_ARENA = create(DEFAULT_ARENA_CAPACITY)
+local function FlushReliableTargets()
+    if next(RELIABLE_TARGET_IDS) == nil then return end
+    local pending = RELIABLE_TARGETS
+    RELIABLE_TARGETS, RELIABLE_TARGET_COUNT = {}, 0
+    table.clear(RELIABLE_TARGET_IDS)
     for player, queue in pending do
-        local records = {}
-        local outputBytes = 0
-        
-        for index = 1, #queue do
-            local record = queue[index][1]
-            
-            records[index] = record
-            outputBytes += len(record)
-        end
-        local payload = create(outputBytes)
-        local offset = 0
-        local passCounts = {}
-        local passLists = table.create(0)
-        for passIndex = 1, 0 do passLists[passIndex] = {} end
-        for index = 1, #queue do
-            local message = queue[index]
-            local bytes = len(records[index])
-            copy(payload, offset, records[index], 0, bytes)
-            offset += bytes
-            passCounts[index] = message[2] and message[2][1] or 0
-            for passIndex = 1, 0 do
-                local values = message[passIndex + 2]
-                passLists[passIndex][index] = values and values[1]
+        local total = #queue
+        local first = 1
+        while first <= total do
+            local last = first
+            local bytes = len(queue[first][1])
+            while last < total and last - first + 1 < MAX_BATCH_MESSAGES do
+                local nextBytes = bytes + len(queue[last + 1][1])
+                if nextBytes > MaxBatchBytes then break end
+                bytes = nextBytes
+                last += 1
             end
-        end
-        local ok, failure
-        if 0 == 0 then
-            ok, failure = pcall(Reliable.FireClient, Reliable, player, payload)
-        else
-            ok, failure = pcall(Reliable.FireClient, Reliable, player, payload, passCounts, table.unpack(passLists, 1, 0))
-        end
-        if ok then
-            
-        else
-            RELIABLE_DROPPED += #queue
-            ReportError(failure)
+            if bytes > len(RELIABLE_TARGET_ARENA) then
+                RELIABLE_TARGET_ARENA = create(math.max(bytes, len(RELIABLE_TARGET_ARENA) * 2))
+            end
+            local arena = RELIABLE_TARGET_ARENA
+            local offset = 0
+            local index = first
+            while index <= last do
+                local id = queue[index][2]
+                local runEnd = index
+                while runEnd < last and queue[runEnd + 1][2] == id do runEnd += 1 end
+                local count = runEnd - index + 1
+                local grouped = count * 1 > 2 * 1 + VarUIntSize(count)
+                if grouped then
+                    writeu8(arena, offset, SEGMENT_MARKER_ID)
+                    writeu8(arena, offset + 1, id)
+                    offset = WriteVarUInt(arena, offset + 2 * 1, count)
+                end
+                for recordIndex = index, runEnd do
+                    if not grouped then
+                        writeu8(arena, offset, id)
+                        offset += 1
+                    end
+                    local body = queue[recordIndex][1]
+                    local bodyBytes = len(body) - 1
+                    copy(arena, offset, body, 1, bodyBytes)
+                    offset += bodyBytes
+                end
+                index = runEnd + 1
+            end
+            local payload = create(offset)
+            copy(payload, 0, arena, 0, offset)
+            local ok, failure = pcall(Reliable.FireClient, Reliable, player, payload)
+            if not ok then
+                RELIABLE_DROPPED += last - first + 1
+                ReportError(failure)
+            end
+            first = last + 1
         end
     end
 end
-local function QueueTarget(player, payload, ...)
-    FlushReliable()
-    local bytes = len(payload) 
-    if bytes > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if TargetedBytes + bytes > MaxBatchBytes or TargetedCount >= MAX_BATCH_MESSAGES then FlushTargeted() end
-    local queue = Targeted[player]
-    if queue == nil then queue = { bytes = 0 }; Targeted[player] = queue end
-    queue[#queue + 1] = { payload, ... }
-    queue.bytes += bytes
-    TargetedBytes += bytes
-    TargetedCount += 1
-    return true
+local function QueueReliableTarget(player, record)
+    local queue = RELIABLE_TARGETS[player]
+    if queue == nil then queue = {}; RELIABLE_TARGETS[player] = queue end
+    queue[#queue + 1] = record
+    RELIABLE_TARGET_IDS[record[2]] = true
+    RELIABLE_TARGET_COUNT += 1
 end
 Players.PlayerRemoving:Connect(function(player)
-    local queue = Targeted[player]
-    if queue then TargetedBytes -= queue.bytes; TargetedCount -= #queue; Targeted[player] = nil end
-    
+    local queue = RELIABLE_TARGETS[player]
+    if queue then RELIABLE_TARGET_COUNT -= #queue; RELIABLE_TARGETS[player] = nil end
+end)
+
+local UNRELIABLE_TARGETS = {}
+local UNRELIABLE_TARGET_IDS = {}
+local UNRELIABLE_TARGET_COUNT = 0
+local UNRELIABLE_TARGET_ARENA = create(DEFAULT_ARENA_CAPACITY)
+local function FlushUnreliableTargets()
+    if next(UNRELIABLE_TARGET_IDS) == nil then return end
+    local pending = UNRELIABLE_TARGETS
+    UNRELIABLE_TARGETS, UNRELIABLE_TARGET_COUNT = {}, 0
+    table.clear(UNRELIABLE_TARGET_IDS)
+    for player, queue in pending do
+        local total = #queue
+        local first = 1
+        while first <= total do
+            local last = first
+            local bytes = len(queue[first][1])
+            while last < total and last - first + 1 < MAX_BATCH_MESSAGES do
+                local nextBytes = bytes + len(queue[last + 1][1])
+                if nextBytes > MaxUnreliableBytes then break end
+                bytes = nextBytes
+                last += 1
+            end
+            if bytes > len(UNRELIABLE_TARGET_ARENA) then
+                UNRELIABLE_TARGET_ARENA = create(math.max(bytes, len(UNRELIABLE_TARGET_ARENA) * 2))
+            end
+            local arena = UNRELIABLE_TARGET_ARENA
+            local offset = 0
+            local index = first
+            while index <= last do
+                local id = queue[index][2]
+                local runEnd = index
+                while runEnd < last and queue[runEnd + 1][2] == id do runEnd += 1 end
+                local count = runEnd - index + 1
+                local grouped = count * 1 > 2 * 1 + VarUIntSize(count)
+                if grouped then
+                    writeu8(arena, offset, SEGMENT_MARKER_ID)
+                    writeu8(arena, offset + 1, id)
+                    offset = WriteVarUInt(arena, offset + 2 * 1, count)
+                end
+                for recordIndex = index, runEnd do
+                    if not grouped then
+                        writeu8(arena, offset, id)
+                        offset += 1
+                    end
+                    local body = queue[recordIndex][1]
+                    local bodyBytes = len(body) - 1
+                    copy(arena, offset, body, 1, bodyBytes)
+                    offset += bodyBytes
+                end
+                index = runEnd + 1
+            end
+            local payload = create(offset)
+            copy(payload, 0, arena, 0, offset)
+            local ok, failure = pcall(Unreliable.FireClient, Unreliable, player, payload)
+            if not ok then
+                UNRELIABLE_DROPPED += last - first + 1
+                ReportError(failure)
+            end
+            first = last + 1
+        end
+    end
+end
+local function QueueUnreliableTarget(player, record)
+    local queue = UNRELIABLE_TARGETS[player]
+    if queue == nil then queue = {}; UNRELIABLE_TARGETS[player] = queue end
+    queue[#queue + 1] = record
+    UNRELIABLE_TARGET_IDS[record[2]] = true
+    UNRELIABLE_TARGET_COUNT += 1
+end
+Players.PlayerRemoving:Connect(function(player)
+    local queue = UNRELIABLE_TARGETS[player]
+    if queue then UNRELIABLE_TARGET_COUNT -= #queue; UNRELIABLE_TARGETS[player] = nil end
 end)
 
 do
@@ -437,7 +662,21 @@ function Net_Booleans_reliable_1.On(callback: Net_Booleans_reliable_ServerEventC
 end
 
 RELIABLE_DISPATCH[1] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data, nextOffset = Decode_Net_Booleans_reliable_1(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_Booleans_reliable_1(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 1, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 1, payload, offset, CompressionEvents[1], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_Booleans_reliable_1(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_Booleans_reliable_1
     if callback == nil then
         return nextOffset
@@ -497,7 +736,21 @@ function Net_Entities_reliable_2.On(callback: Net_Entities_reliable_ServerEventC
 end
 
 RELIABLE_DISPATCH[2] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data, nextOffset = Decode_Net_Entities_reliable_2(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_Entities_reliable_2(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 2, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 2, payload, offset, CompressionEvents[2], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_Entities_reliable_2(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_Entities_reliable_2
     if callback == nil then
         return nextOffset
@@ -527,13 +780,13 @@ local function Decode_Net_Vectors_reliable_3(payload, payloadLength, offset, dec
     local arrayValues_5 = table.create(100)
     for arrayIndex_4 = 1, 100 do
         local arrayValue_6
-        local vectorNext_7 = varCursor_3 + 12
+        local vectorNext_7 = varCursor_3 + 6
         if vectorNext_7 > payloadLength then
             error(ERR_BOUNDS)
         end
-        local vectorX_8 = readf32(payload, varCursor_3)
-        local vectorY_9 = readf32(payload, varCursor_3 + 4)
-        local vectorZ_10 = readf32(payload, varCursor_3 + 8)
+        local vectorX_8 = readf16(payload, varCursor_3)
+        local vectorY_9 = readf16(payload, varCursor_3 + 2)
+        local vectorZ_10 = readf16(payload, varCursor_3 + 4)
         arrayValue_6 = Vector3.new(vectorX_8, vectorY_9, vectorZ_10)
         varCursor_3 = vectorNext_7
         arrayValues_5[arrayIndex_4] = arrayValue_6
@@ -560,7 +813,21 @@ function Net_Vectors_reliable_3.On(callback: Net_Vectors_reliable_ServerEventCal
 end
 
 RELIABLE_DISPATCH[3] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data, nextOffset = Decode_Net_Vectors_reliable_3(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_Vectors_reliable_3(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 3, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 3, payload, offset, CompressionEvents[3], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_Vectors_reliable_3(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_Vectors_reliable_3
     if callback == nil then
         return nextOffset
@@ -630,7 +897,21 @@ function Net_Strings_reliable_4.On(callback: Net_Strings_reliable_ServerEventCal
 end
 
 RELIABLE_DISPATCH[4] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data, nextOffset = Decode_Net_Strings_reliable_4(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_Strings_reliable_4(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 4, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 4, payload, offset, CompressionEvents[4], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_Strings_reliable_4(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_Strings_reliable_4
     if callback == nil then
         return nextOffset
@@ -646,14 +927,7 @@ local Net_Mixed_reliable_5: Net_Mixed_reliable_ServerApi = {} :: Net_Mixed_relia
 local MESSAGE_ID_Net_Mixed_reliable_5 = 5
 
 local function Decode_Net_Mixed_reliable_5(payload, payloadLength, offset, decodeBudget)
-    local decoded_data_id
-    local decoded_data_health
-    local decoded_data_position
-    local decoded_data_velocity
-    local decoded_data_name
-    local decoded_data_isRunning
-    local decoded_data_animation
-    local decoded_data_team
+    local decoded_data
     local prefixCursor_1 = offset
     local lengthNext_3 = prefixCursor_1 + 1
     if lengthNext_3 > payloadLength then error(ERR_BOUNDS) end
@@ -667,46 +941,64 @@ local function Decode_Net_Mixed_reliable_5(payload, payloadLength, offset, decod
     if varCursor_5 > payloadLength then
         error(ERR_BOUNDS)
     end
-    decoded_data_id = (readu8(payload, fixedCursor_4) :: u8)
+    local structValue_6 = {}
+    local structField_7
+    structField_7 = (readu8(payload, fixedCursor_4) :: u8)
     fixedCursor_4 += 1
-    decoded_data_health = (readu8(payload, fixedCursor_4) :: u8)
+    structValue_6["id"] = structField_7
+    local structField_8
+    structField_8 = (readu8(payload, fixedCursor_4) :: u8)
     fixedCursor_4 += 1
-    local vectorNext_6 = varCursor_5 + 12
-    if vectorNext_6 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    local vectorX_7 = readf32(payload, varCursor_5)
-    local vectorY_8 = readf32(payload, varCursor_5 + 4)
-    local vectorZ_9 = readf32(payload, varCursor_5 + 8)
-    decoded_data_position = Vector3.new(vectorX_7, vectorY_8, vectorZ_9)
-    varCursor_5 = vectorNext_6
-    local vectorNext_10 = varCursor_5 + 12
+    structValue_6["health"] = structField_8
+    local structField_9
+    local vectorNext_10 = varCursor_5 + 6
     if vectorNext_10 > payloadLength then
         error(ERR_BOUNDS)
     end
-    local vectorX_11 = readf32(payload, varCursor_5)
-    local vectorY_12 = readf32(payload, varCursor_5 + 4)
-    local vectorZ_13 = readf32(payload, varCursor_5 + 8)
-    decoded_data_velocity = Vector3.new(vectorX_11, vectorY_12, vectorZ_13)
+    local vectorX_11 = readf16(payload, varCursor_5)
+    local vectorY_12 = readf16(payload, varCursor_5 + 2)
+    local vectorZ_13 = readf16(payload, varCursor_5 + 4)
+    structField_9 = Vector3.new(vectorX_11, vectorY_12, vectorZ_13)
     varCursor_5 = vectorNext_10
-    local stringNext_14 = varCursor_5 + stringLen_2
-    if stringNext_14 > payloadLength then
+    structValue_6["position"] = structField_9
+    local structField_14
+    local vectorNext_15 = varCursor_5 + 6
+    if vectorNext_15 > payloadLength then
         error(ERR_BOUNDS)
     end
-    decoded_data_name = readstring(payload, varCursor_5, stringLen_2)
-    varCursor_5 = stringNext_14
-    local rawBool_15 = readu8(payload, fixedCursor_4)
+    local vectorX_16 = readf16(payload, varCursor_5)
+    local vectorY_17 = readf16(payload, varCursor_5 + 2)
+    local vectorZ_18 = readf16(payload, varCursor_5 + 4)
+    structField_14 = Vector3.new(vectorX_16, vectorY_17, vectorZ_18)
+    varCursor_5 = vectorNext_15
+    structValue_6["velocity"] = structField_14
+    local structField_19
+    local stringNext_20 = varCursor_5 + stringLen_2
+    if stringNext_20 > payloadLength then
+        error(ERR_BOUNDS)
+    end
+    structField_19 = readstring(payload, varCursor_5, stringLen_2)
+    varCursor_5 = stringNext_20
+    structValue_6["name"] = structField_19
+    local structField_21
+    local rawBool_22 = readu8(payload, fixedCursor_4)
     fixedCursor_4 += 1
-    decoded_data_isRunning = rawBool_15 == 1
-    decoded_data_animation = (readu8(payload, fixedCursor_4) :: u8)
+    structField_21 = rawBool_22 == 1
+    structValue_6["isRunning"] = structField_21
+    local structField_23
+    structField_23 = (readu8(payload, fixedCursor_4) :: u8)
     fixedCursor_4 += 1
-    decoded_data_team = (readu8(payload, fixedCursor_4) :: u8)
+    structValue_6["animation"] = structField_23
+    local structField_24
+    structField_24 = (readu8(payload, fixedCursor_4) :: u8)
     fixedCursor_4 += 1
+    structValue_6["team"] = structField_24
+    decoded_data = structValue_6
     offset = varCursor_5
-    return decoded_data_id, decoded_data_health, decoded_data_position, decoded_data_velocity, decoded_data_name, decoded_data_isRunning, decoded_data_animation, decoded_data_team, offset
+    return decoded_data, offset
 end
 
-local Handler_Net_Mixed_reliable_5: ((player: Player, data_id: u8, data_health: u8, data_position: Vector3, data_velocity: Vector3, data_name: string, data_isRunning: boolean, data_animation: u8, data_team: u8) -> ())? = nil
+local Handler_Net_Mixed_reliable_5: ((player: Player, data: BenchMixed) -> ())? = nil
 local HandlerToken_Net_Mixed_reliable_5 = 0
 
 function Net_Mixed_reliable_5.On(callback: Net_Mixed_reliable_ServerEventCallback): Connection
@@ -723,25 +1015,26 @@ function Net_Mixed_reliable_5.On(callback: Net_Mixed_reliable_ServerEventCallbac
 end
 
 RELIABLE_DISPATCH[5] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data_id, decoded_data_health, decoded_data_position, decoded_data_velocity, decoded_data_name, decoded_data_isRunning, decoded_data_animation, decoded_data_team, nextOffset = Decode_Net_Mixed_reliable_5(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_Mixed_reliable_5(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 5, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 5, payload, offset, CompressionEvents[5], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_Mixed_reliable_5(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_Mixed_reliable_5
     if callback == nil then
         return nextOffset
     end
-    -- Satset benchmark patch: this dispatch passed the eight decoded fields flat, so a
-    -- handler written for the BenchMixed table saw its id field instead of the table.
-    -- EventReceiver1 declares the callback as (T) with T the table, so wrap here. The
-    -- message id plus field bytes are unchanged; regen drops this.
-    xpcall(callback, ReportError, player, {
-        id = decoded_data_id,
-        health = decoded_data_health,
-        position = decoded_data_position,
-        velocity = decoded_data_velocity,
-        name = decoded_data_name,
-        isRunning = decoded_data_isRunning,
-        animation = decoded_data_animation,
-        team = decoded_data_team,
-    })
+    xpcall(callback, ReportError, player, decoded_data)
     return nextOffset
 end
 
@@ -780,7 +1073,21 @@ function Net_SingleValue_reliable_6.On(callback: Net_SingleValue_reliable_Server
 end
 
 RELIABLE_DISPATCH[6] = function(player, payload, payloadLength, offset, decodeBudget)
-    local decoded_data, nextOffset = Decode_Net_SingleValue_reliable_6(payload, payloadLength, offset, decodeBudget)
+    if offset >= payloadLength then error(ERR_BOUNDS) end
+    local mode = readu8(payload, offset)
+    local history = decodeBudget.compression
+    if history == nil then history = __nr_newHistory(); decodeBudget.compression = history end
+    local decoded_data, nextOffset
+    if mode == 0 or mode == 3 then
+        decoded_data, nextOffset = Decode_Net_SingleValue_reliable_6(payload, payloadLength, offset + 1, decodeBudget)
+        __nr_commitFull(history, 6, payload, offset + 1, nextOffset - offset - 1, mode == 3)
+    else
+        local body, incomingNext = __nr_decompress(history, 6, payload, offset, CompressionEvents[6], mode)
+        if body == nil then error("Missing compression baseline") end
+        decoded_data, nextOffset = Decode_Net_SingleValue_reliable_6(body, len(body), 0, decodeBudget)
+        if nextOffset ~= len(body) then error(ERR_BOUNDS) end
+        nextOffset = incomingNext
+    end
     local callback = Handler_Net_SingleValue_reliable_6
     if callback == nil then
         return nextOffset
@@ -793,8 +1100,9 @@ APIs[6] = Net_SingleValue_reliable_6
 end
 local function StepReplication()
     FlushReliable()
-    FlushTargeted()
+    FlushReliableTargets()
     FlushUnreliable()
+    FlushUnreliableTargets()
 end
 
 RunService.Heartbeat:Connect(StepReplication)
@@ -936,8 +1244,8 @@ end
 local Stats: NetStats = {
     GetReliableDropped = function() return RELIABLE_DROPPED end,
     GetUnreliableDropped = function() return UNRELIABLE_DROPPED end,
-    GetReliableQueueSize = function() return RELIABLE_QUEUE_SIZE + TargetedCount end,
-    GetUnreliableQueueSize = function() return UNRELIABLE_QUEUE_SIZE end,
+    GetReliableQueueSize = function() return RELIABLE_QUEUE_SIZE + RELIABLE_TARGET_COUNT end,
+    GetUnreliableQueueSize = function() return UNRELIABLE_QUEUE_SIZE + UNRELIABLE_TARGET_COUNT end,
 }
 
 local Net = {

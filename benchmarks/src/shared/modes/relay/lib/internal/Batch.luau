@@ -1,7 +1,11 @@
 local Definition = require(if script then script.Parent.Parent.Definition else "../Definition")
 local BatchFrame = require(if script then script.Parent.BatchFrame else "./BatchFrame")
+local Diagnostics = require(if script then script.Parent.Diagnostics else "./Diagnostics")
 
+local snapshotEncode = BatchFrame.snapshotEncode
 local MAXIMUM_RECORDS = 32
+local MAXIMUM_REFERENCES = 16
+local REFERENCE_BYTES = 8
 local RELIABLE_LIMIT = 8_192
 local UNRELIABLE_LIMIT = 900
 local REPORT_ZERO = table.freeze({
@@ -49,6 +53,10 @@ local function clearPayload(record)
 	record.count = 0
 	record.reliableBytes = 3
 	record.unreliableBytes = 3
+	record.reliableReferenceFormat = false
+	record.unreliableReferenceFormat = false
+	record.reliableReferences = 0
+	record.unreliableReferences = 0
 end
 
 local function settle(record, owner, ok, problem, finalReport)
@@ -60,16 +68,40 @@ local function settle(record, owner, ok, problem, finalReport)
 	record.state = "Terminal"
 	local result = table.freeze({ ok = ok, error = problem, report = finalReport })
 	record.result = result
+	record.lastFlush = result
 	return result
+end
+
+local function retainOpenFailure(record, owner, problem)
+	if owner.flushOwner == record then owner.flushOwner = nil end
+	local finalReport = report(0, 0, 0, 0, record.count)
+	local result = table.freeze({ ok = false, error = problem, report = finalReport })
+	record.lastFlush = result
+	return result.ok, result.error, result.report
 end
 
 local function terminalError(owner)
 	return owner.terminalError or Definition.error("Destroyed")
 end
 
+local function recordReport(owner, reason, endpointId, delivery)
+	if owner == nil or not owner.alive then return end
+	local diagnostics = owner.diagnostics
+	if diagnostics ~= nil then
+		Diagnostics.report(diagnostics, reason, endpointId, delivery)
+	end
+end
+
+local function recordSubmitted(owner, endpointId, delivery, bytes)
+	if owner == nil or not owner.alive then return end
+	local diagnostics = owner.diagnostics
+	if diagnostics == nil or diagnostics.traffic == nil then return end
+	Diagnostics.recordSubmitted(diagnostics, endpointId, delivery, bytes)
+end
+
 local function invalidate(record, owner, problem)
 	if record.result ~= nil then return record.result end
-	if record.flushing then
+	if record.state == "Sealed" then
 		cancelTimer(record)
 		clearOwner(record, owner)
 		record.owner = nil
@@ -111,42 +143,68 @@ local function schedule(record, delay)
 end
 
 local function submit(record, eventName, ...)
-	if record.state ~= "Open" then return false, Definition.error("QueueClosed") end
+	local event = if record.events == nil then nil else record.events[eventName]
+	local endpointId = if event == nil then nil else event.id
+	if record.state ~= "Open" then
+		recordReport(record.owner, "QueueClosed", endpointId, if event == nil then nil else event.delivery)
+		return false, Definition.error("QueueClosed")
+	end
 	local owner = record.owner
-	if owner == nil or owner.batch ~= record then return false, Definition.error("QueueClosed") end
+	if owner == nil or owner.batch ~= record then
+		recordReport(owner, "QueueClosed", endpointId, if event == nil then nil else event.delivery)
+		return false, Definition.error("QueueClosed")
+	end
 	if not owner.alive then
 		local problem = terminalError(owner)
 		invalidate(record, owner, problem)
 		return false, problem
 	end
-	if owner.flushOwner ~= nil then return false, Definition.error("QueueBusy") end
+	if owner.flushOwner ~= nil then
+		recordReport(owner, "QueueBusy", endpointId, if event == nil then nil else event.delivery)
+		return false, Definition.error("QueueBusy")
+	end
 	local alive, problem = owner.check()
 	if not alive then
 		invalidate(record, owner, problem)
+		recordReport(owner, if problem == nil then nil else problem.code, endpointId, if event == nil then nil else event.delivery)
 		return false, problem
 	end
-	if record.count >= MAXIMUM_RECORDS then return false, Definition.error("QueueFull") end
+	if record.count >= MAXIMUM_RECORDS then
+		recordReport(owner, "QueueFull", endpointId, if event == nil then nil else event.delivery)
+		return false, Definition.error("QueueFull")
+	end
 
-	local event = record.events[eventName]
-	local valid, body = event.encode(...)
-	if not valid or typeof(body) ~= "buffer" then return false, Definition.error("InvalidPayload") end
-	local bodyBytes = buffer.len(body)
+	local body, bodyBytes, references, referenceCount, hasReferenceFormat = snapshotEncode(event, ...)
+	if body == nil then
+		recordReport(owner, "InvalidPayload", endpointId, event.delivery)
+		return false, Definition.error("InvalidPayload")
+	end
 	local delivery = event.delivery
 	local unreliable = delivery == "Unreliable"
 	local bytes = if unreliable then record.unreliableBytes else record.reliableBytes
+	local queuedReferences = if unreliable then record.unreliableReferences else record.reliableReferences
+	local alreadyHasReferenceFormat = if unreliable then record.unreliableReferenceFormat else record.reliableReferenceFormat
 	local limit = if unreliable then UNRELIABLE_LIMIT else RELIABLE_LIMIT
-	if bodyBytes < 3 or bytes + 2 + bodyBytes > limit then
+	local addedBytes = 2 + bodyBytes + referenceCount * REFERENCE_BYTES
+		+ (if hasReferenceFormat and not alreadyHasReferenceFormat then 1 else 0)
+	if queuedReferences + referenceCount > MAXIMUM_REFERENCES or bytes + addedBytes > limit then
+		recordReport(owner, "QueueFull", endpointId, delivery)
 		return false, Definition.error("QueueFull")
 	end
 
 	local channel = if unreliable then record.unreliable else record.reliable
-	channel[#channel + 1] = body
+	channel[#channel + 1] = if references == nil then body else { body = body, references = references }
 	record.count += 1
 	if unreliable then
-		record.unreliableBytes += 2 + bodyBytes
+		record.unreliableBytes += addedBytes
+		record.unreliableReferenceFormat = alreadyHasReferenceFormat or hasReferenceFormat
+		record.unreliableReferences += referenceCount
 	else
-		record.reliableBytes += 2 + bodyBytes
+		record.reliableBytes += addedBytes
+		record.reliableReferenceFormat = alreadyHasReferenceFormat or hasReferenceFormat
+		record.reliableReferences += referenceCount
 	end
+	recordSubmitted(owner, endpointId, delivery, bodyBytes + referenceCount * REFERENCE_BYTES)
 
 	if record.count == 1 then
 		record.deadline = owner.now() + record.flushAfter
@@ -160,7 +218,7 @@ flush = function(record)
 		local result = record.result
 		return result.ok, result.error, result.report
 	end
-	if record.flushing then
+	if record.state ~= "Open" then
 		return false, Definition.error("QueueBusy"), queueBusyReport(record)
 	end
 	local owner = record.owner
@@ -168,9 +226,6 @@ flush = function(record)
 		local problem = record.terminalError or Definition.error("QueueClosed")
 		local result = settle(record, nil, false, problem, REPORT_ZERO)
 		return result.ok, result.error, result.report
-	end
-	if record.state ~= "Open" or record.flushing then
-		return false, Definition.error("QueueBusy"), queueBusyReport(record)
 	end
 	if owner.flushOwner ~= nil then
 		return false, Definition.error("QueueBusy"), queueBusyReport(record)
@@ -189,74 +244,139 @@ flush = function(record)
 	end
 
 	cancelTimer(record)
+	local totalBytes = (if #record.reliable > 0 then record.reliableBytes else 0)
+		+ (if #record.unreliable > 0 then record.unreliableBytes else 0)
+	local audience = record.audience
+	if record.broadcast and record.count > 0 then
+		local resolved, resolveProblem = owner.resolveBroadcastAudience()
+		if record.result ~= nil then
+			local result = record.result
+			return result.ok, result.error, result.report
+		end
+		if record.owner ~= owner or owner.batch ~= record or owner.flushOwner ~= record or not owner.alive then
+			local result = settle(record, owner, false, terminalError(owner), REPORT_ZERO)
+			return result.ok, result.error, result.report
+		end
+		if resolved == nil then
+			return retainOpenFailure(record, owner, resolveProblem or Definition.error("InvalidAudience"))
+		end
+		audience = resolved
+	elseif record.reusable and audience ~= nil and record.count > 0 then
+		audience = table.clone(audience)
+	end
+	if totalBytes > 0 and owner.admit ~= nil and not owner.admit(totalBytes, audience) then
+		return retainOpenFailure(record, owner, Definition.error("OutboundRateLimited"))
+	end
 	record.state = "Sealed"
-	record.flushing = true
 	local selected = record.count
 	local remaining = 0
-	local audience = record.audience
 	local reliable = record.reliable
 	local unreliable = record.unreliable
 	local reliableCount = #reliable
 	local unreliableCount = #unreliable
-	record.audience = nil
-	record.reliable = nil
-	record.unreliable = nil
-	record.events = nil
 	record.count = 0
+	if not record.reusable then
+		record.audience = nil
+		record.reliable = nil
+		record.unreliable = nil
+		record.events = nil
+	end
 
 	local reliableHandoffs, unreliableHandoffs, logicalHandoffs = 0, 0, 0
 	local failed
 	local function sendChannel(delivery, bodies, count, limit)
 		if count == 0 then return true, nil end
-		local packet = BatchFrame.wrap(1, bodies, limit)
-		table.clear(bodies)
-		if packet == nil then return false, Definition.error("TransportFailure") end
-		local handoffOk, handoffError, handoffs = owner.handoff(delivery, packet, audience)
+		local packet, references
+		if count == MAXIMUM_RECORDS and delivery == "Reliable" and audience ~= nil
+			and not record.broadcast and not record.reliableReferenceFormat then
+			packet = BatchFrame.wrapFullPlainFifo(bodies, record.reliableBytes)
+		end
+		if packet == nil then packet, references = BatchFrame.wrap(1, bodies, limit) end
+		if packet == nil then
+			table.clear(bodies)
+			recordReport(owner, "TransportFailure")
+			return false, Definition.error("TransportFailure")
+		end
+		local handoffOk, handoffError, handoffs
+		if record.broadcast then
+			handoffOk, handoffError, handoffs = owner.broadcastHandoff(delivery, packet, references)
+		else
+			handoffOk, handoffError, handoffs = owner.handoff(delivery, packet, audience, references)
+		end
 		if delivery == "Reliable" then
 			reliableHandoffs += handoffs
 		else
 			unreliableHandoffs += handoffs
 		end
+		local recipientCount = if record.broadcast then handoffs * #audience else handoffs
+		Diagnostics.recordSentPacket(owner, delivery, packet, references, bodies, count, handoffs, recipientCount)
+		table.clear(bodies)
 		logicalHandoffs += handoffs * count
 		return handoffOk, handoffError
 	end
 
 	local reliableOk, reliableError = sendChannel("Reliable", reliable, reliableCount, RELIABLE_LIMIT)
-	if not owner.alive then
+	if not owner.alive or (record.reusable and (record.owner ~= owner or owner.batch ~= record
+		or owner.flushOwner ~= record)) then
 		failed = owner.terminalError or Definition.error("Destroyed")
 	elseif not reliableOk then
 		failed = reliableError
 	else
 		local unreliableOk, unreliableError = sendChannel("Unreliable", unreliable, unreliableCount, UNRELIABLE_LIMIT)
-		if not owner.alive then
+		if not owner.alive or (record.reusable and (record.owner ~= owner or owner.batch ~= record
+			or owner.flushOwner ~= record)) then
 			failed = owner.terminalError or Definition.error("Destroyed")
 		elseif not unreliableOk then
 			failed = unreliableError
 		end
 	end
 
-	table.clear(reliable)
 	table.clear(unreliable)
-	audience = nil
-	if owner.flushOwner == record then owner.flushOwner = nil end
-	record.flushing = false
 	local finalReport = report(reliableHandoffs, unreliableHandoffs, logicalHandoffs, selected, remaining)
+	if failed == nil and record.reusable and (record.owner ~= owner or owner.batch ~= record
+		or owner.flushOwner ~= record or not owner.alive) then
+		failed = record.terminalError or terminalError(owner)
+	end
+	if owner.flushOwner == record then owner.flushOwner = nil end
+	audience = nil
+	if failed == nil and record.reusable then
+		record.state = "Open"
+		record.deadline = nil
+		record.count = 0
+		record.reliableBytes = 3
+		record.unreliableBytes = 3
+		record.reliableReferenceFormat = false
+		record.unreliableReferenceFormat = false
+		record.reliableReferences = 0
+		record.unreliableReferences = 0
+		record.reliable = reliable
+		record.unreliable = unreliable
+		local result = table.freeze({ ok = true, error = nil, report = finalReport })
+		record.lastFlush = result
+		return true, nil, finalReport
+	end
 	local result = settle(record, owner, failed == nil, failed, finalReport)
 	return result.ok, result.error, result.report
 end
 
-local function create(owner, audience, flushAfter)
+local function create(owner, audience, flushAfter, reusable, broadcast)
 	local alive, problem = owner.check()
 	if not alive then return nil, problem end
 	if owner.batch ~= nil then return nil, Definition.error("QueueLimit") end
 	local record = {
 		owner = owner,
 		audience = audience,
+		reusable = reusable == true,
+		broadcast = broadcast == true,
 		flushAfter = flushAfter,
 		state = "Open",
 		count = 0,
 		reliableBytes = 3,
 		unreliableBytes = 3,
+		reliableReferenceFormat = false,
+		unreliableReferenceFormat = false,
+		reliableReferences = 0,
+		unreliableReferences = 0,
 		reliable = {},
 		unreliable = {},
 		events = owner.events,
@@ -265,7 +385,6 @@ local function create(owner, audience, flushAfter)
 		deadline = nil,
 		result = nil,
 		terminalError = nil,
-		flushing = false,
 	}
 	local eventHandles = {}
 	for name, event in owner.events do
@@ -280,6 +399,9 @@ local function create(owner, audience, flushAfter)
 		events = table.freeze(eventHandles),
 		Flush = function()
 			return flush(record)
+		end,
+		GetStatus = function()
+			return table.freeze({ state = record.state, pendingRecords = record.count, lastFlush = record.lastFlush })
 		end,
 		Cancel = function()
 			if record.state ~= "Open" or record.result ~= nil then return end
@@ -305,7 +427,7 @@ end
 
 local function prune(owner, player)
 	local record = owner.batch
-	if record == nil or record.state ~= "Open" or record.audience == nil then return end
+	if record == nil or (record.state ~= "Open" and not record.reusable) or record.audience == nil then return end
 	local audience = record.audience
 	local write = 1
 	for read = 1, #audience do

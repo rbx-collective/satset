@@ -14,7 +14,7 @@ local SatsetBatcher = require(ReplicatedStorage.references.Satset.Core.Batcher)
 Satset.start({
 	batching = BenchmarkConfig.batching,
 })
-SatsetBatcher.setDebugGcEnabled(true)
+SatsetBatcher.setDebugGcEnabled(BenchmarkConfig.satsetDebugGc == true)
 
 if BenchmarkConfig.groupSmokeTest then
 	local packet = require(ReplicatedStorage.Shared.GroupSmoke)
@@ -78,6 +78,7 @@ type Benchmark = {
 	ContentCheck: { [string]: number }?,
 	ContentCheckRecieved: { [string]: number }?,
 	ContentMatch: boolean?,
+	ValidationBad: number?,
 }
 
 type Results = {
@@ -252,16 +253,19 @@ local function buildSatsetWireShape(stats: { [string]: number }, sent: number): 
 	local reliableCommitBytes = stats.reliableCommitBytes
 	local deltaInputBytes = stats.deltaInputBytes
 	local bytesPerPacket = divideOrZero(reliableCommitBytes, sent)
+	local bytesPerCall = divideOrZero(reliableCommitBytes, reliableCommits)
 
 	return {
 		byteSource = "measured-buffer",
 		bytesPerPacket = bytesPerPacket,
+		bytesPerCall = bytesPerCall,
 		rawBytes = reliableCommitBytes,
 		reliableCommitBytes = reliableCommitBytes,
 		reliableCommits = reliableCommits,
-		rawBytesPerCommit = divideOrZero(reliableCommitBytes, reliableCommits),
+		callsPerFrame = divideOrZero(reliableCommits, BenchmarkConfig.targetFrames),
+		rawBytesPerCommit = bytesPerCall,
 		rawBytesPerPacket = bytesPerPacket,
-		bytesPerCommit = divideOrZero(reliableCommitBytes, reliableCommits),
+		bytesPerCommit = bytesPerCall,
 		groupedRuns = stats.groupedRuns,
 		groupedPackets = stats.groupedPackets,
 		groupedHeaderBytesSaved = stats.groupedHeaderBytesSaved,
@@ -282,14 +286,17 @@ local function buildXorWireShape(stats: { [string]: number }, sent: number): { [
 	local rawBytes = stats.clientRawBytes
 	local encodedBytes = stats.clientEncodedBytes
 	local encodedBytesPerPacket = divideOrZero(encodedBytes, sent)
+	local bytesPerCall = divideOrZero(rawBytes, encodeCalls)
 
 	return {
 		byteSource = "measured-buffer",
 		bytesPerPacket = encodedBytesPerPacket,
+		bytesPerCall = bytesPerCall,
 		rawBytes = rawBytes,
 		encodedBytes = encodedBytes,
 		encodeCalls = encodeCalls,
-		rawBytesPerCommit = divideOrZero(rawBytes, encodeCalls),
+		callsPerFrame = divideOrZero(encodeCalls, BenchmarkConfig.targetFrames),
+		rawBytesPerCommit = bytesPerCall,
 		encodedBytesPerCommit = divideOrZero(encodedBytes, encodeCalls),
 		rawBytesPerPacket = divideOrZero(rawBytes, sent),
 		encodedBytesPerPacket = encodedBytesPerPacket,
@@ -302,13 +309,16 @@ local function buildSendWireShape(stats: { [string]: number }, sent: number, byt
 	local sendCalls = stats.clientSendCalls
 	local rawBytes = stats.clientRawBytes
 	local bytesPerPacket = divideOrZero(rawBytes, sent)
+	local bytesPerCall = divideOrZero(rawBytes, sendCalls)
 
 	return {
 		byteSource = byteSource or "measured-buffer",
 		bytesPerPacket = bytesPerPacket,
+		bytesPerCall = bytesPerCall,
 		rawBytes = rawBytes,
 		sendCalls = sendCalls,
-		rawBytesPerCommit = divideOrZero(rawBytes, sendCalls),
+		callsPerFrame = divideOrZero(sendCalls, BenchmarkConfig.targetFrames),
+		rawBytesPerCommit = bytesPerCall,
 		rawBytesPerPacket = bytesPerPacket,
 	}
 end
@@ -675,6 +685,20 @@ local function runAll()
 		for tool, count in tools do
 			if results[bench] and results[bench][tool] then
 				results[bench][tool].Recieve = count
+			end
+		end
+	end
+
+	local serverValidationErrors = ReplicatedStorage.Shared.GetRecieved:InvokeServer("getValidationErrors") or {}
+	for bench, tools in results do
+		for tool, result in tools do
+			if result.Status == "skipped" then
+				continue
+			end
+			local bad = (serverValidationErrors[bench] and serverValidationErrors[bench][tool]) or 0
+			result.ValidationBad = bad
+			if bad > 0 and not getPartialReason(tool, bench) then
+				error(`[Satset Benchmark] {tool} {bench} failed payload validation ({bad} mismatches).`)
 			end
 		end
 	end

@@ -103,9 +103,9 @@ export type Net_Strings_reliable_ServerApi = {
 }
 
 export type Net_Mixed_reliable_Args = () -> BenchMixed
-export type Net_Mixed_reliable_TupleHandler = (u8, u8, Vector3, Vector3, string, boolean, u8, u8) -> ()
-export type Net_Mixed_reliable_ClientEventCallback = (data_id: u8, data_health: u8, data_position: Vector3, data_velocity: Vector3, data_name: string, data_isRunning: boolean, data_animation: u8, data_team: u8) -> ()
-export type Net_Mixed_reliable_ServerEventCallback = (player: Player, data_id: u8, data_health: u8, data_position: Vector3, data_velocity: Vector3, data_name: string, data_isRunning: boolean, data_animation: u8, data_team: u8) -> ()
+export type Net_Mixed_reliable_TupleHandler = (BenchMixed) -> ()
+export type Net_Mixed_reliable_ClientEventCallback = (data: BenchMixed) -> ()
+export type Net_Mixed_reliable_ServerEventCallback = (player: Player, data: BenchMixed) -> ()
 export type Net_Mixed_reliable_ClientApi = {
     Fire: (BenchMixed) -> boolean,
 }

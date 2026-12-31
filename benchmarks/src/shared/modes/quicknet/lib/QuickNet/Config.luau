@@ -4,7 +4,7 @@ Note: 1KB = 1000 bytes, 1MB = 1M bytes
 ]]
 
 local Config = {
-	DebugMode = true,
+	DebugMode = false,
 	DefaultRateLimit = {Max = 60, Time = 1},
 	DefaultResponseTimeout = 10,
 	MaxCallsPerFrame = 1000,

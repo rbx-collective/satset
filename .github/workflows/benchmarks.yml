@@ -11,6 +11,7 @@ on:
       - benchmarks/src/shared/benches/**
       - benchmarks/src/shared/modes/ion/lib/**
       - benchmarks/src/shared/modes/blink_gen/**
+      - benchmarks/src/shared/modes/blinkblox_gen/**
       - benchmarks/src/shared/modes/netray_compile_gen/**
       - benchmarks/src/shared/modes/courier_gen/**
       - benchmarks/cpu/**
@@ -20,7 +21,7 @@ on:
       passes:
         description: Number of interleaved passes per workload
         type: string
-        default: "3"
+        default: "5"
       frames:
         description: Measured frames per pass (200 events per frame)
         type: string
@@ -81,7 +82,7 @@ jobs:
 
       - name: Run headless CPU benchmark suite and render chart
         env:
-          PASSES: ${{ github.event.inputs.passes || '3' }}
+          PASSES: ${{ github.event.inputs.passes || '5' }}
           FRAMES: ${{ github.event.inputs.frames || '30' }}
           FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
         run: python3 benchmarks/cpu/benchmark.py --passes "$PASSES" --frames "$FRAMES" --flag "$FLAG" --out-dir /tmp/satset-cpu-bench

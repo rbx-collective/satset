@@ -10,7 +10,7 @@ local SatsetBatcher = require(ReplicatedStorage.references.Satset.Core.Batcher)
 Satset.start({
 	batching = BenchmarkConfig.batching,
 })
-SatsetBatcher.setDebugGcEnabled(true)
+SatsetBatcher.setDebugGcEnabled(BenchmarkConfig.satsetDebugGc == true)
 
 local function runGroupSmokeTest()
 	local control = ReplicatedStorage.Shared.GroupSmokeControl
@@ -129,10 +129,10 @@ local function compareValues(a: any, b: any): boolean
 		return math.abs(a - b) < 0.5
 	end
 	if typeof(a) == "Vector3" and typeof(b) == "Vector3" then
-		return (a - b).Magnitude < 1.0
+		return math.abs(a.X - b.X) <= 1.0 and math.abs(a.Y - b.Y) <= 1.0 and math.abs(a.Z - b.Z) <= 1.0
 	end
 	if typeof(a) == "Vector2" and typeof(b) == "Vector2" then
-		return (a - b).Magnitude < 1.0
+		return math.abs(a.X - b.X) <= 1.0 and math.abs(a.Y - b.Y) <= 1.0
 	end
 	return a == b
 end
@@ -168,6 +168,9 @@ end
 
 -- Track received counts per bench per tool for loss calculation.
 local received = {}
+local validationErrors: { [string]: { [string]: number } } = {}
+local validateAll = BenchmarkConfig.validateAllPayloads == true
+local totalExpectedEvents = BenchmarkConfig.targetFrames * BenchmarkConfig.eventsPerFrame
 -- Content fingerprint per tool for the Strings probe: string count, character sum,
 -- and a 32-bit mix of the last three bytes of every string (the per-frame digits).
 -- Accumulates across the whole session; the Strings bench runs once per tool.
@@ -179,11 +182,22 @@ for name, data in Benches do
 	end
 
 	local benchReceived = {}
+	local benchValidationErrors: { [string]: number } = {}
 	received[name] = benchReceived
+	validationErrors[name] = benchValidationErrors
 	local expectedFirstPayload = PayloadVariants.make(name, data, 1, BenchmarkConfig.payloadVariant, 1)
+	local expectedLastPayload = PayloadVariants.make(
+		name,
+		data,
+		BenchmarkConfig.targetFrames,
+		BenchmarkConfig.payloadVariant,
+		BenchmarkConfig.eventsPerFrame
+	)
 
 	local function onReceive(tool: string)
 		benchReceived[tool] = 0
+		benchValidationErrors[tool] = 0
+		local warnedMismatch = false
 
 		local checks
 		if contentCheckStrings and name == "Strings" then
@@ -202,16 +216,51 @@ for name, data in Benches do
 			end
 
 			benchReceived[tool] += 1
-			if benchReceived[tool] > 1 then
+			local idx = benchReceived[tool]
+
+			if validateAll then
+				if tool == "relay" and idx > 1 then
+					return
+				end
+				local frame = ((idx - 1) // BenchmarkConfig.eventsPerFrame) + 1
+				local slot = ((idx - 1) % BenchmarkConfig.eventsPerFrame) + 1
+				local expected = if idx == 1
+					then expectedFirstPayload
+					else PayloadVariants.make(name, data, frame, BenchmarkConfig.payloadVariant, slot)
+				if not compareValues(expected, value) then
+					benchValidationErrors[tool] += 1
+					if not warnedMismatch then
+						warnedMismatch = true
+						warn(`Received incorrect data with {tool} for {name} (frame={frame}, slot={slot})`)
+						print("Expected:", expected)
+						print("Received:", value)
+					end
+				elseif idx == 1 then
+					print("> " .. tool .. " passed " .. name .. " validation!")
+				end
 				return
 			end
 
-			if not compareValues(expectedFirstPayload, value) then
-				warn("Received incorrect data with " .. tool .. " for " .. name)
-				print("Expected:", expectedFirstPayload)
-				print("Received:", value)
-			else
-				print("> " .. tool .. " passed " .. name .. " validation!")
+			if idx == 1 then
+				if not compareValues(expectedFirstPayload, value) then
+					benchValidationErrors[tool] += 1
+					warnedMismatch = true
+					warn("Received incorrect data with " .. tool .. " for " .. name)
+					print("Expected:", expectedFirstPayload)
+					print("Received:", value)
+				else
+					print("> " .. tool .. " passed " .. name .. " validation!")
+				end
+			elseif idx == totalExpectedEvents and tool ~= "relay" then
+				if not compareValues(expectedLastPayload, value) then
+					benchValidationErrors[tool] += 1
+					if not warnedMismatch then
+						warnedMismatch = true
+						warn(`Received incorrect final payload with {tool} for {name} (idx={idx})`)
+						print("Expected:", expectedLastPayload)
+						print("Received:", value)
+					end
+				end
 			end
 		end
 	end
@@ -265,6 +314,8 @@ ReplicatedStorage.Shared.GetRecieved.OnServerInvoke = function(_player, action: 
 		return contentCheck
 	elseif action == "getRelayServerDiagnostics" then
 		return Modes.relay.getServerDiagnostics()
+	elseif action == "getValidationErrors" then
+		return validationErrors
 	end
 
 	return received

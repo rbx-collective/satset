@@ -41,6 +41,7 @@ ALL_TOOLS = [
 
 FLOOR_TOOLS = [
     "satset",
+    "blinkblox",
     "warp",
     "quicknet",
     "netray_compile",
@@ -50,71 +51,7 @@ FLOOR_TOOLS = [
     "virtualnet",
 ]
 
-GC_COMPARE_TOOLS = ["satset", "virtualnet", "ion", "warp", "blink"]
-
-# Fallback min and max Kbps p50 from the December 31, 2026 three-run Studio capture when --static-runs is omitted
-STATIC_3RUN_OBSERVED = {
-    "Entities": {
-        "satset": [2.78, 2.99],
-        "warp": [8.12, 13.60],
-        "quicknet": [38.95, 39.15],
-        "netray_compile": [39.06, 39.10],
-        "ion": [77.03, 77.40],
-        "zap": [39.11, 39.12],
-        "blink": [39.06, 39.20],
-        "virtualnet": [39.44, 39.47],
-    },
-    "Vectors": {
-        "satset": [2.73, 2.85],
-        "warp": [2.72, 6.02],
-        "quicknet": [38.99, 39.26],
-        "netray_compile": [72.45, 72.68],
-        "ion": [77.01, 77.19],
-        "zap": [72.70, 72.88],
-        "blink": [72.84, 73.12],
-        "virtualnet": [72.93, 73.22],
-    },
-    "Mixed": {
-        "satset": [2.40, 2.56],
-        "warp": [2.33, 2.65],
-        "quicknet": [4.29, 4.43],
-        "netray_compile": [4.99, 5.27],
-        "ion": [4.04, 4.34],
-        "zap": [5.00, 5.30],
-        "blink": [5.18, 5.39],
-        "virtualnet": [5.52, 5.60],
-    },
-    "Booleans": {
-        "satset": [2.52, 2.60],
-        "warp": [2.43, 3.29],
-        "quicknet": [10.29, 10.53],
-        "netray_compile": [10.31, 10.55],
-        "ion": [10.14, 10.48],
-        "zap": [29.37, 29.53],
-        "blink": [29.38, 29.62],
-        "virtualnet": [2324.70, 2330.06],
-    },
-    "SingleValue": {
-        "satset": [2.41, 2.53],
-        "warp": [2.38, 2.54],
-        "quicknet": [2.60, 2.68],
-        "netray_compile": [2.47, 2.63],
-        "ion": [2.32, 2.56],
-        "zap": [2.57, 2.69],
-        "blink": [2.47, 2.65],
-        "virtualnet": [3.00, 3.06],
-    },
-    "Strings": {
-        "satset": [3.33, 3.40],
-        "warp": [3.78, 11.85],
-        "quicknet": [95.88, 97.08],
-        "netray_compile": [96.45, 96.62],
-        "ion": [765.29, 768.55],
-        "zap": [100.56, 100.69],
-        "blink": [100.49, 101.02],
-        "virtualnet": [96.15, 96.85],
-    },
-}
+GC_COMPARE_TOOLS = ["satset", "blinkblox", "virtualnet", "ion", "warp"]
 
 DISPLAY_NAME = {
     "satset": "Satset",
@@ -213,24 +150,20 @@ def load_json(path: Path):
         return json.load(fh)
 
 
-def load_static_ranges(static_runs_dir: Path | None):
-    if static_runs_dir is None:
-        return STATIC_3RUN_OBSERVED
-    files = [
-        static_runs_dir / "static_full_14tools.json",
-        static_runs_dir / "static_full_14tools_v2.json",
-        static_runs_dir / "static_full_14tools_v3.json",
-    ]
-    passes = [load_json(p) for p in files]
-    ranges = {}
+def load_spreads(spreads_path: Path):
+    data = load_json(spreads_path)
+    static_ranges = {}
+    moving_ranges = {}
     for wl in WORKLOADS:
-        ranges[wl] = {}
-        for t in FLOOR_TOOLS:
-            if passes[0][wl][t].get("Status") == "skipped":
-                continue
-            vals = [round(p[wl][t]["NormalizedBandwidth"][0], 2) for p in passes]
-            ranges[wl][t] = [min(vals), max(vals)]
-    return ranges
+        static_ranges[wl] = {
+            t: [vals["kbps_p50"][0], vals["kbps_p50"][2]]
+            for t, vals in data["static"][wl].items()
+        }
+        moving_ranges[wl] = {
+            t: [vals["kbps_p50"][0], vals["kbps_p50"][2]]
+            for t, vals in data["moving"][wl].items()
+        }
+    return moving_ranges, static_ranges, data["meta"]
 
 
 def get_calls(row):
@@ -451,7 +384,7 @@ def draw_relay_hatched_bar(ax, x, y, w, h, zorder=3, clipped=False):
 
 
 def draw_header(ax, renderer, version_label: str):
-    title_obj = ax.text(0.42, 0.44, "Satset Studio benchmarks", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
+    title_obj = ax.text(0.42, 0.44, "Satset Studio Benchmarks", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
     ver_x = title_bbox.x1 + 0.18
     ver_obj = ax.text(ver_x + 0.09, 0.44, version_label, fontfamily=MONO, fontsize=9.6, fontweight="bold", color="#FFFFFF", va="center", ha="left", zorder=4)
@@ -462,7 +395,7 @@ def draw_header(ax, renderer, version_label: str):
 
     ax.text(
         0.42, 0.76,
-        "Roblox Studio  ·  14 libraries  ·  600 frames × 200 events (120,000 per workload)  ·  Moving & Static (Run 3 of 3)",
+        "Roblox Studio  ·  14 libraries  ·  600 frames × 200 events (120,000 per workload)  ·  3 runs each (Moving & Static)",
         fontfamily=SANS, fontsize=9.5, color=TEXT_MUTED, va="center", ha="left",
     )
     ax.plot([0.42, 5.20], [0.94, 0.94], color=TEAL, lw=2.2, solid_capstyle="round")
@@ -484,7 +417,7 @@ def draw_header(ax, renderer, version_label: str):
     ax.plot([lx + 0.03, lx + 0.35], [ym, ym], color=TEXT_PRI, lw=1.25, linestyle=(0, (1.8, 1.3)), zorder=4)
     for wx in (lx + 0.03, lx + 0.35):
         ax.plot([wx, wx], [ym - 0.046, ym + 0.046], color=TEXT_PRI, lw=1.25, zorder=4)
-    ax.text(lx + 0.47, ym, "3-run static spread (Run 1 to Run 3)", fontfamily=SANS, fontsize=8.8, color=TEXT_BODY, va="center")
+    ax.text(lx + 0.47, ym, "3-run spread (min to max across 3 runs)", fontfamily=SANS, fontsize=8.8, color=TEXT_BODY, va="center")
 
     lx = 11.45
     draw_relay_hatched_bar(ax, lx, ym - 0.078, 0.38, 0.156, zorder=3)
@@ -508,7 +441,7 @@ def draw_section1_all14(ax, m_stats, s_stats):
 
     yh = 2.24
     ax.text(name_r, yh, "Library", fontfamily=SANS, fontsize=8.6, fontweight="bold", color=TEXT_MUTED, va="center", ha="right")
-    ax.text(bw_x0 + bw_w * 0.5, yh, "Moving BW (0 to 10×)", fontfamily=SANS, fontsize=8.6, fontweight="bold", color=TEXT_MUTED, va="center", ha="center")
+    ax.text(bw_x0 + bw_w * 0.5, yh, "Moving BW (0 to 16×)", fontfamily=SANS, fontsize=8.6, fontweight="bold", color=TEXT_MUTED, va="center", ha="center")
     ax.text(bw_num_r, yh, "Move", fontfamily=SANS, fontsize=8.6, fontweight="bold", color=TEXT_MUTED, va="center", ha="right")
     ax.text(stat_r, yh, "Static", fontfamily=SANS, fontsize=8.6, fontweight="bold", color=TEXT_MUTED, va="center", ha="right")
     ax.text(gc_x0 + gc_w * 0.5, yh, "Moving Avg GC (0 to 3.4k bytes per event)", fontfamily=SANS, fontsize=8.0, fontweight="bold", color=TEXT_MUTED, va="center", ha="center")
@@ -528,9 +461,9 @@ def draw_section1_all14(ax, m_stats, s_stats):
     step = 0.268
     bh = 0.184
     gc_max = 3400.0
-    bw_max = 10.0
+    bw_max = 16.0
 
-    for tk in (2, 5, 10):
+    for tk in (4, 8, 12, 16):
         tx = bw_x0 + (tk / bw_max) * bw_w
         ax.plot([tx, tx], [y0 - 0.05, y0 + 13 * step + bh + 0.04], color=GRID, lw=0.65, zorder=0.5)
     for gtk in (1000, 2000, 3000):
@@ -591,17 +524,17 @@ def draw_section1_all14(ax, m_stats, s_stats):
         comp_txt = f"{fc} of 6" if fc == 6 else f"{fc} full ({pc}p)"
         ax.text(comp_r, ym, comp_txt, fontfamily=MONO, fontsize=8.5, fontweight="bold" if t == "satset" else "normal", color=TEAL_TEXT if t == "satset" else (RELAY_TEXT if fc < 6 else TEXT_MUTED), va="center", ha="right")
 
-    ax.text(x0, 6.38, "Amber striped Warp rows grouped multiple frames into fewer than 600 sends (460 to 595 on Static).  * Relay skipped 4 array workloads (>64 element cap) and admitted ~20% on 2.", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
+    ax.text(x0, 6.38, "Amber striped Warp rows grouped multiple frames into fewer than 600 sends (466 to 600 on Static; 374 to 600 on Moving).  * Relay skipped 4 array workloads (>64 element cap) and admitted ~20% on 2.", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
 
 
-def draw_section2_compare(ax, renderer, moving, static, static_ranges):
+def draw_section2_compare(ax, renderer, moving, static, moving_ranges, static_ranges, meta):
     x0, x1 = 0.42, 15.18
     cw = x1 - x0
 
     ax.text(x0, 6.80, "PER-WORKLOAD BANDWIDTH AND GC (5 LIBRARIES)", fontfamily=SANS, fontsize=10.8, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     ax.text(x0, 7.03, "Exact Kbps p50 and GC bytes per event (120,000 events). Shaded GC cell marks the lowest among the 5 libraries shown.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
 
-    col_ws = [1.50, 1.32, 2.22, 1.18, 1.10, 1.12, 1.02, 1.10, 1.10, 3.10]
+    col_ws = [1.46, 1.24, 2.26, 1.14, 1.06, 1.20, 1.10, 0.96, 1.00, 3.34]
     cxs = []
     pos = x0
     for wc in col_ws:
@@ -614,11 +547,11 @@ def draw_section2_compare(ax, renderer, moving, static, static_ranges):
         ("Lowest Complete", "left"),
         ("Peer Med", "right"),
         ("Satset GC", "right"),
+        ("BlinkBlox GC", "right"),
         ("VirtNet GC", "right"),
         ("Ion GC", "right"),
         ("Warp GC", "right"),
-        ("Blink GC", "right"),
-        ("FPS or 3-Run Range", "center"),
+        ("Satset 3-Run Range", "center"),
     ]
     yh = 7.30
     for i, (htxt, align) in enumerate(hdrs):
@@ -691,18 +624,18 @@ def draw_section2_compare(ax, renderer, moving, static, static_ranges):
 
             if not is_static:
                 sfps = data[w]["satset"]["Framerate"][1]
-                sdur = data[w]["satset"]["Duration"]
-                fmin = min(data[w][t]["Framerate"][1] for t in comp)
-                rng = f"field {fmin:.0f}-60" if fmin < 60 else "field 60"
-                ax.text(cxs[9] + col_ws[9] * 0.5, y, f"{sfps:.0f} FPS ({rng}) · {sdur:.1f}s", fontfamily=MONO, fontsize=8.2, color=TEXT_BODY, va="center", ha="center", zorder=2)
+                vmin, vmax = moving_ranges[w]["satset"]
+                ax.text(cxs[9] + col_ws[9] * 0.5, y, f"[{vmin:.2f}-{vmax:.2f}] · {sfps:.0f} FPS", fontfamily=MONO, fontsize=8.1, color=TEXT_BODY, va="center", ha="center", zorder=2)
             else:
                 vmin, vmax = static_ranges[w]["satset"]
-                ax.text(cxs[9] + col_ws[9] * 0.5, y, f"Runs 1-3 [{vmin:.2f}-{vmax:.2f}] Kbps", fontfamily=MONO, fontsize=8.2, color=TEXT_MUTED, va="center", ha="center", zorder=2)
+                ax.text(cxs[9] + col_ws[9] * 0.5, y, f"Runs 1-3 [{vmin:.2f}-{vmax:.2f}] Kbps", fontfamily=MONO, fontsize=8.1, color=TEXT_MUTED, va="center", ha="center", zorder=2)
             y += 0.260
         return y
 
-    ym_end = draw_group("MOVING  ·  ACTIVE CHANGING PAYLOAD", 7.60, moving, is_static=False)
-    draw_group("STATIC  ·  REPEATED PAYLOAD  ·  RUN 3 PUBLISHED", ym_end + 0.12, static, is_static=True)
+    m_run = meta.get("movingPublishedRun", 1)
+    s_run = meta.get("staticPublishedRun", 3)
+    ym_end = draw_group(f"MOVING  ·  ACTIVE CHANGING PAYLOAD  ·  RUN {m_run} PUBLISHED (MEDIAN)", 7.60, moving, is_static=False)
+    draw_group(f"STATIC  ·  REPEATED PAYLOAD  ·  RUN {s_run} PUBLISHED (MEDIAN)", ym_end + 0.12, static, is_static=True)
 
 
 def draw_static_floor_panel(ax, renderer, x0, panel_w, y0, wl, static_data, static_ranges, x_max, x_ticks):
@@ -712,7 +645,7 @@ def draw_static_floor_panel(ax, renderer, x0, panel_w, y0, wl, static_data, stat
 
     title_obj = ax.text(x0, y0 + 0.08, f"Static · {wl}", fontfamily=SANS, fontsize=9.8, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
-    ax.text(title_bbox.x1 + 0.18, y0 + 0.08, "Run 3 · dashed = Run 1 to 3", fontfamily=SANS, fontsize=8.2, color=TEAL_TEXT, va="center", ha="left")
+    ax.text(title_bbox.x1 + 0.18, y0 + 0.08, "Median run · dashed = 3-run range", fontfamily=SANS, fontsize=8.2, color=TEAL_TEXT, va="center", ha="left")
     ax.text(x0 + panel_w, y0 + 0.08, "Kbps p50", fontfamily=MONO, fontsize=8.2, color=TEXT_MUTED, va="center", ha="right")
     ax.plot([x0, x0 + panel_w], [y0 + 0.20, y0 + 0.20], color=DIVIDER, lw=0.85)
 
@@ -782,17 +715,17 @@ def draw_static_floor_panel(ax, renderer, x0, panel_w, y0, wl, static_data, stat
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    ap.add_argument("--static-runs", type=Path, default=None, help="Directory containing the three raw static run JSON files")
-    ap.add_argument("--version", type=str, default="v0.7.0")
+    ap.add_argument("--spreads", type=Path, default=BENCH_DIR / "studio-spreads.json", help="Path to studio-spreads.json")
+    ap.add_argument("--version", type=str, default="v0.8.0-rc.1")
     args = ap.parse_args()
 
     moving = load_json(BENCH_DIR / "moving-benchmark.json")
     static = load_json(BENCH_DIR / "static-benchmark.json")
-    static_ranges = load_static_ranges(args.static_runs)
+    moving_ranges, static_ranges, meta = load_spreads(args.spreads)
     m_stats = compute_suite_stats(moving)
     s_stats = compute_suite_stats(static)
 
-    fig_w, fig_h = 15.60, 14.60
+    fig_w, fig_h = 15.60, 14.95
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=220, facecolor=BG)
     ax = fig.add_axes([0, 0, 1, 1], facecolor=BG)
     ax.set_xlim(0, fig_w)
@@ -807,19 +740,19 @@ def main():
     draw_section1_all14(ax, m_stats, s_stats)
 
     ax.plot([0.42, 15.18], [6.56, 6.56], color=DIVIDER, lw=0.95)
-    draw_section2_compare(ax, renderer, moving, static, static_ranges)
+    draw_section2_compare(ax, renderer, moving, static, moving_ranges, static_ranges, meta)
 
     ax.plot([0.42, 15.18], [11.28, 11.28], color=DIVIDER, lw=0.95)
     ax.text(0.42, 11.50, "STATIC FRAMING FLOOR (3-RUN RANGE & WARP FRAME GROUPING)", fontfamily=SANS, fontsize=10.8, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
-    ax.text(0.42, 11.73, "Eight complete libraries near Roblox's 2.3 to 2.6 Kbps framing floor. Bars show Run 3; dashed brackets show Run 1 to Run 3.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
+    ax.text(0.42, 11.73, "Nine complete libraries near Roblox's 2.3 to 2.6 Kbps framing floor. Bars show published median run; dashed brackets show 3-run range.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
 
     draw_static_floor_panel(ax, renderer, 0.42, 7.12, 11.98, "Mixed", static, static_ranges, x_max=8.6, x_ticks=[0, 2, 4, 6, 8])
     draw_static_floor_panel(ax, renderer, 8.06, 7.12, 11.98, "SingleValue", static, static_ranges, x_max=6.0, x_ticks=[0, 1, 2, 3, 4, 5, 6])
 
-    ax.plot([0.42, 15.18], [13.98, 13.98], color=DIVIDER, lw=0.9)
-    ax.text(0.42, 14.17, "Data from benchmarks/moving-benchmark.json and benchmarks/static-benchmark.json  ·  Ion v0.2 (b4c7cbd) unmodified", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
-    ax.text(15.18, 14.17, f"Satset {args.version}", fontfamily=MONO, fontsize=8.4, fontweight="bold", color=TEXT_PRI, va="center", ha="right")
-    ax.text(0.42, 14.38, "Static ran three full passes because repeated payloads sit near Roblox's 2.3 to 2.6 Kbps framing floor. Run 1 also carried a 33 to 49 ms timer offset removed before Run 2 and Run 3.", fontfamily=SANS, fontsize=8.1, color=TEXT_MUTED, va="center", ha="left")
+    ax.plot([0.42, 15.18], [14.22, 14.22], color=DIVIDER, lw=0.9)
+    ax.text(0.42, 14.42, "Data from benchmarks/moving-benchmark.json, static-benchmark.json, and studio-spreads.json  ·  13/13 measured-buffer wire counters", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
+    ax.text(15.18, 14.42, f"Satset {args.version}", fontfamily=MONO, fontsize=8.4, fontweight="bold", color=TEXT_PRI, va="center", ha="right")
+    ax.text(0.42, 14.66, "Limits lifted, vector precision matched (f16 / qvec3 where supported), satsetDebugGc=false. Opt-in delta enabled: Satset, BlinkBlox ReliableDelta=Auto, NetRay Repeat, VirtualNet transpose.", fontfamily=SANS, fontsize=8.0, color=TEXT_MUTED, va="center", ha="left")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out, dpi=220, facecolor=BG)

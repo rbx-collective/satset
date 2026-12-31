@@ -91,10 +91,28 @@ function Transport.open(self: Self)
     folder.Parent = rooted(storage)
 end
 
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+
+function Transport.resetDebugStats()
+    __satsetDebugStats.clientSendCalls = 0
+    __satsetDebugStats.clientRawBytes = 0
+end
+
+function Transport.getDebugStats(): { [string]: number }
+    return {
+        clientSendCalls = __satsetDebugStats.clientSendCalls,
+        clientRawBytes = __satsetDebugStats.clientRawBytes,
+    }
+end
+
 -- A client names nobody and reaches the server. A server naming nobody reaches everyone.
 function Transport.fire(self: Self, at: Channel, to: Player?, bytes: buffer, refs: Sidecar?)
     local remote = self.remotes[at]
-    if not self.isServer then return remote:FireServer(bytes, refs) end
+    if not self.isServer then
+        __satsetDebugStats.clientSendCalls += 1
+        __satsetDebugStats.clientRawBytes += buffer.len(bytes)
+        return remote:FireServer(bytes, refs)
+    end
     if to ~= nil then return remote:FireClient(to, bytes, refs) end
     remote:FireAllClients(bytes, refs)
 end

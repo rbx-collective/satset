@@ -6,7 +6,7 @@
 -- Name: Client
 -- Purpose: Generated runtime for client networking
 -- Generated-by: NetRay-Compiler
--- Version: 0.2.0
+-- Version: 0.2.1
 
 local Types = require(script.Parent.Types)
 type u8 = typeof(Types.u8)
@@ -50,7 +50,7 @@ end
 local MAX_BATCH_MESSAGES = math.huge
 local DEFAULT_ARENA_CAPACITY = 256
 local MaxBatchBytes = math.huge
-local MaxUnreliableBytes = math.huge
+local MaxUnreliableBytes = 900
 local MaxPollingMessages = math.huge
 local MaxDecodeWork = math.huge
 local LastErrorTime = -math.huge
@@ -62,10 +62,61 @@ local create = buffer.create
 local copy = buffer.copy
 local len = buffer.len
 local writeu8 = buffer.writeu8
+local writeu16 = buffer.writeu16
+local function writef16(payload, offset, value)
+    local sign = 0
+    if value < 0 or (value == 0 and 1 / value < 0) then
+        sign = 32768
+        value = -value
+    end
+    if value ~= value then
+        writeu16(payload, offset, sign + 32256)
+        return
+    end
+    if value == math.huge then
+        writeu16(payload, offset, sign + 31744)
+        return
+    end
+    if value == 0 then
+        writeu16(payload, offset, sign)
+        return
+    end
+    local fraction, exponent = math.frexp(value)
+    local exp = exponent - 1
+    local mant = fraction * 2 - 1
+    local halfExp = exp + 15
+    local halfMant
+    if halfExp <= 0 then
+        local scaled = value / (2 ^ -24)
+        halfMant = math.floor(scaled)
+        local remainder = scaled - halfMant
+        if remainder > 0.5 or (remainder == 0.5 and halfMant % 2 ~= 0) then halfMant += 1 end
+        writeu16(payload, offset, sign + halfMant)
+        return
+    end
+    if halfExp >= 31 then
+        writeu16(payload, offset, sign + 31744)
+        return
+    end
+    local scaled = mant * 1024
+    halfMant = math.floor(scaled)
+    local remainder = scaled - halfMant
+    if remainder > 0.5 or (remainder == 0.5 and halfMant % 2 ~= 0) then halfMant += 1 end
+    if halfMant >= 1024 then
+        halfMant = 0
+        halfExp += 1
+        if halfExp >= 31 then
+            writeu16(payload, offset, sign + 31744)
+            return
+        end
+    end
+    writeu16(payload, offset, sign + halfExp * 1024 + halfMant)
+end
 
-local writef32 = buffer.writef32
 local writestring = buffer.writestring
 local readu8 = buffer.readu8
+local readu16 = buffer.readu16
+local readu32 = buffer.readu32
 
 local band = bit32.band
 local bor = bit32.bor
@@ -166,10 +217,133 @@ local MAX_UNRELIABLE_ID = 0
 local MAX_FUNCTION_ID = 0
 local RELIABLE_DISPATCH = table.create(MAX_RELIABLE_ID)
 local UNRELIABLE_DISPATCH = table.create(MAX_UNRELIABLE_ID)
-local RELIABLE_SKIP = table.create(MAX_RELIABLE_ID)
-local UNRELIABLE_SKIP = table.create(MAX_UNRELIABLE_ID)
 local FUNCTION_DISPATCH = table.create(MAX_FUNCTION_ID)
 
+-- The first record of a new history also clears whatever the receiver still holds.
+local function __nr_newHistory()
+    return { values = {}, bytes = 0, count = 0, fresh = true }
+end
+
+-- Keyed events keep one baseline per first value, stored beside the event's ID.
+local function __nr_baselineId(id, source, offset, keyBytes)
+    if keyBytes == 1 then return id + 65536 * (1 + buffer.readu8(source, offset)) end
+    if keyBytes == 2 then return id + 65536 * (1 + buffer.readu16(source, offset)) end
+    return id + 65536 * (1 + buffer.readu32(source, offset))
+end
+
+local function __nr_commitFull(state, id, source, offset, length, reset)
+    if reset then state.values, state.bytes, state.count, state.fresh = {}, 0, 0, false end
+    if length > MaxBatchBytes then return end
+    local previous = state.values[id]
+    if previous == nil or buffer.len(previous) ~= length then
+        local count = state.count + (previous and 0 or 1)
+        local bytes = state.bytes - (previous and buffer.len(previous) or 0) + length
+        assert(bytes <= MaxBatchBytes, "Compression baseline budget exceeded")
+        assert(count <= 4096, "Compression baseline entry budget exceeded")
+        previous = buffer.create(length)
+        state.values[id], state.bytes, state.count = previous, bytes, count
+    end
+    buffer.copy(previous, 0, source, offset, length)
+end
+
+local function __nr_equalBytes(a, aOffset, b, bOffset, length)
+    local index = 0
+    while index + 4 <= length do
+        if buffer.readu32(a, aOffset + index) ~= buffer.readu32(b, bOffset + index) then return false end
+        index += 4
+    end
+    while index < length do
+        if buffer.readu8(a, aOffset + index) ~= buffer.readu8(b, bOffset + index) then return false end
+        index += 1
+    end
+    return true
+end
+
+-- Writes one record and returns the offset after it. The output needs room for a full record, its mode and a mask.
+local function __nr_compress(state, id, source, offset, length, event, output, at, stream)
+    local keyBytes = event and event.key or 0
+    if keyBytes > 0 then id = __nr_baselineId(id, source, offset, keyBytes) end
+    local previous = state.values[id]
+    local mode = stream
+    if previous and buffer.len(previous) == length then
+        local maskOffset = at + 1 + keyBytes
+        local finish
+        if event then
+            finish = event.delta(previous, source, offset, output, maskOffset)
+            if finish == maskOffset + event.mask then finish = maskOffset; mode += 1 else mode += 2 end
+        elseif __nr_equalBytes(previous, 0, source, offset, length) then
+            finish = maskOffset
+            mode += 1
+        else
+            buffer.copy(previous, 0, source, offset, length)
+        end
+        if finish and finish <= at + length then
+            buffer.writeu8(output, at, mode)
+            if keyBytes > 0 then buffer.copy(output, at + 1, source, offset, keyBytes) end
+            return finish
+        end
+        mode = stream
+    else
+        local reset = length <= MaxBatchBytes and (state.fresh or state.bytes - (previous and buffer.len(previous) or 0) + length > MaxBatchBytes or (not previous and state.count >= 4096))
+        __nr_commitFull(state, id, source, offset, length, reset)
+        if reset then mode += 3 end
+    end
+    buffer.writeu8(output, at, mode)
+    buffer.copy(output, at + 1, source, offset, length)
+    return at + 1 + length
+end
+
+-- Recipients of one record usually hold the same baseline buffer, so the record keeps the last result for the next one.
+-- Baselines are shared between players here and must be replaced, never changed.
+local function __nr_compressTarget(state, id, record, offset, length, event, output, at)
+    local body = record[1]
+    local baselineId = id
+    if event and event.key > 0 then baselineId = __nr_baselineId(id, body, offset, event.key) end
+    local previous = state.values[baselineId]
+    local known = previous and buffer.len(previous) == length
+    if known then
+        if record.previous == previous then
+            state.values[baselineId] = record.baseline
+            buffer.copy(output, at, record.encoded)
+            return at + buffer.len(record.encoded)
+        end
+        local own = buffer.create(length)
+        buffer.copy(own, 0, previous)
+        state.values[baselineId] = own
+    end
+    local finish = __nr_compress(state, id, body, offset, length, event, output, at, 0)
+    if known and buffer.readu8(output, at) == 1 then state.values[baselineId] = previous end
+    if record.shared then
+        if known then
+            local encoded = buffer.create(finish - at)
+            buffer.copy(encoded, 0, output, at, finish - at)
+            record.previous, record.encoded, record.baseline = previous, encoded, state.values[baselineId]
+        elseif state.values[baselineId] then
+            record.full = record.full or state.values[baselineId]
+            state.values[baselineId] = record.full
+        end
+    end
+    return finish
+end
+
+-- Returns the updated baseline, or nil when it is missing, then the offset after the record.
+local function __nr_decompress(state, id, payload, offset, event, mode)
+    local keyBytes = event and event.key or 0
+    if keyBytes > 0 then id = __nr_baselineId(id, payload, offset + 1, keyBytes) end
+    local previous = state.values[id]
+    offset += 1 + keyBytes
+    if mode == 1 then return previous, offset end
+    assert(mode == 2 and event, "Invalid compression mode")
+    return previous, event.apply(previous or event.scratch, payload, offset)
+end
+local CompressionEvents = {}
+
+CompressionEvents[1] = false
+CompressionEvents[2] = false
+CompressionEvents[3] = false
+CompressionEvents[4] = false
+CompressionEvents[5] = false
+CompressionEvents[6] = false
 local RELIABLE_ARENA_CAPACITY = 0
 local RELIABLE_ARENA = create(RELIABLE_ARENA_CAPACITY)
 local RELIABLE_CURSOR = 0
@@ -177,63 +351,57 @@ local RELIABLE_QUEUE_SIZE = 0
 local RELIABLE_DROPPED = 0
 local RELIABLE_ENDS = {}
 local RELIABLE_IDS = {}
--- Satset benchmark patch: outgoing wire accounting, June v0.1.1 convention.
-local DebugStats = {
-	clientSendCalls = 0,
-	clientRawBytes = 0,
-}
-
-local function FlushReliable()
-    if RELIABLE_QUEUE_SIZE == 0 then return end
-    
-    local outputSize = RELIABLE_CURSOR
-    local index = 1
+local RELIABLE_OUTPUT = create(DEFAULT_ARENA_CAPACITY)
+local function EncodeReliable(history, stream)
+    local required = RELIABLE_CURSOR + RELIABLE_QUEUE_SIZE + 1
+    if required > len(RELIABLE_OUTPUT) then RELIABLE_OUTPUT = create(math.max(required, len(RELIABLE_OUTPUT) * 2)) end
+    local output = RELIABLE_OUTPUT
+    local offset, sourceOffset, index = 0, 0, 1
     while index <= RELIABLE_QUEUE_SIZE do
         local last = index
         local messageId = RELIABLE_IDS[index]
         while last < RELIABLE_QUEUE_SIZE and RELIABLE_IDS[last + 1] == messageId do last += 1 end
         local count = last - index + 1
-        local savings = count * 1 - (2 * 1 + VarUIntSize(count))
-        if savings > 0 then outputSize -= savings end
-        index = last + 1
-    end
-    local payloadToSend = create(outputSize)
-    local outputOffset = 0
-    local sourceOffset = 0
-    index = 1
-    while index <= RELIABLE_QUEUE_SIZE do
-        local last = index
-        local messageId = RELIABLE_IDS[index]
-        while last < RELIABLE_QUEUE_SIZE and RELIABLE_IDS[last + 1] == messageId do last += 1 end
-        local count = last - index + 1
-        if count * 1 > 2 * 1 + VarUIntSize(count) then
-            writeu8(payloadToSend, outputOffset, SEGMENT_MARKER_ID)
-            writeu8(payloadToSend, outputOffset + 1, messageId)
-            outputOffset = WriteVarUInt(payloadToSend, outputOffset + 2 * 1, count)
-            for bodyIndex = index, last do
-                local bodyStart = sourceOffset + 1
-                local bodyEnd = RELIABLE_ENDS[bodyIndex]
-                local bodySize = bodyEnd - bodyStart
-                copy(payloadToSend, outputOffset, RELIABLE_ARENA, bodyStart, bodySize)
-                outputOffset += bodySize
-                sourceOffset = bodyEnd
+        local event = CompressionEvents[messageId]
+        local grouped = count * 1 > 2 * 1 + VarUIntSize(count)
+        if grouped then
+            writeu8(output, offset, SEGMENT_MARKER_ID)
+            writeu8(output, offset + 1, messageId)
+            offset = WriteVarUInt(output, offset + 2 * 1, count)
+        end
+        for bodyIndex = index, last do
+            if not grouped then
+                writeu8(output, offset, messageId)
+                offset += 1
             end
-        else
-            local runEnd = RELIABLE_ENDS[last]
-            local runSize = runEnd - sourceOffset
-            copy(payloadToSend, outputOffset, RELIABLE_ARENA, sourceOffset, runSize)
-            outputOffset += runSize
-            sourceOffset = runEnd
+            local bodyStart = sourceOffset + 1
+            sourceOffset = RELIABLE_ENDS[bodyIndex]
+            if event ~= nil then
+                offset = __nr_compress(history, messageId, RELIABLE_ARENA, bodyStart, sourceOffset - bodyStart, event, output, offset, stream)
+            else
+                copy(output, offset, RELIABLE_ARENA, bodyStart, sourceOffset - bodyStart)
+                offset += sourceOffset - bodyStart
+            end
         end
         index = last + 1
     end
-    DebugStats.clientSendCalls += 1
-    DebugStats.clientRawBytes += len(payloadToSend)
-    Reliable:FireServer(payloadToSend)
+    local payload = create(offset)
+    copy(payload, 0, output, 0, offset)
+    return payload
+end
+
+-- Satset bench measurement hook: counts real FireServer calls and buffer bytes.
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+local function FlushReliable()
+    if RELIABLE_QUEUE_SIZE == 0 then return end
+    local payloadToSend = EncodeReliable(__nr_newHistory(), 0)
     RELIABLE_CURSOR = 0
     RELIABLE_QUEUE_SIZE = 0
     table.clear(RELIABLE_ENDS)
     table.clear(RELIABLE_IDS)
+    __satsetDebugStats.clientSendCalls += 1
+    __satsetDebugStats.clientRawBytes += buffer.len(payloadToSend)
+    Reliable:FireServer(payloadToSend)
 end
 
 local UNRELIABLE_ARENA_CAPACITY = 0
@@ -245,7 +413,6 @@ local UNRELIABLE_ENDS = {}
 local UNRELIABLE_IDS = {}
 local function FlushUnreliable()
     if UNRELIABLE_QUEUE_SIZE == 0 then return end
-    
     local outputSize = UNRELIABLE_CURSOR
     local index = 1
     while index <= UNRELIABLE_QUEUE_SIZE do
@@ -287,85 +454,28 @@ local function FlushUnreliable()
         end
         index = last + 1
     end
-    DebugStats.clientSendCalls += 1
-    DebugStats.clientRawBytes += len(payloadToSend)
-    Unreliable:FireServer(payloadToSend)
     UNRELIABLE_CURSOR = 0
     UNRELIABLE_QUEUE_SIZE = 0
     table.clear(UNRELIABLE_ENDS)
     table.clear(UNRELIABLE_IDS)
+    Unreliable:FireServer(payloadToSend)
 end
 
 do
 local Net_Booleans_reliable_1: Net_Booleans_reliable_ClientApi = {} :: Net_Booleans_reliable_ClientApi
 local MESSAGE_ID_Net_Booleans_reliable_1 = 1
 
-local function Encode_Net_Booleans_reliable_1(data)
-    local arrayLen_1 = #data
-    if arrayLen_1 ~= 1000 then
-        error(ERR_SCHEMA)
-    end
-    local totalSize = 126
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_Booleans_reliable_1)
-    local offset = 1
-    local boolIndex_3 = 1
-    for _ = 1, 1000 // 8 do
-        writeu8(payload, offset,
-            (if data[boolIndex_3] then 1 else 0) +
-            (if data[boolIndex_3 + 1] then 2 else 0) +
-            (if data[boolIndex_3 + 2] then 4 else 0) +
-            (if data[boolIndex_3 + 3] then 8 else 0) +
-            (if data[boolIndex_3 + 4] then 16 else 0) +
-            (if data[boolIndex_3 + 5] then 32 else 0) +
-            (if data[boolIndex_3 + 6] then 64 else 0) +
-            (if data[boolIndex_3 + 7] then 128 else 0)
-        )
-        boolIndex_3 += 8
-        offset += 1
-    end
-    if boolIndex_3 <= 1000 then
-        local boolByte_4, boolMask_5 = 0, 1
-        for boolIndex_3 = boolIndex_3, 1000 do
-            if data[boolIndex_3] then boolByte_4 += boolMask_5 end
-            boolMask_5 *= 2
-        end
-        writeu8(payload, offset, boolByte_4)
-        offset += 1
-    end
-    return payload
-end
-
 local Handler_Net_Booleans_reliable_1: ((data: { boolean }) -> ())? = nil
 local HandlerToken_Net_Booleans_reliable_1 = 0
 
-local function Skip_Net_Booleans_reliable_1(payload, payloadLength, offset, decodeBudget)
-    decodeBudget = decodeBudget or { remaining = MaxDecodeWork }
-    local skipArrayCount_1 = 1000
-    if skipArrayCount_1 < 1000 then
-        error(ERR_SCHEMA)
-    end
-    decodeBudget.remaining -= skipArrayCount_1
-    if decodeBudget.remaining < 0 then error(ERR_BOUNDS) end
-    local skipArrayFixedNext_3 = offset + 125
-    if skipArrayFixedNext_3 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    offset = skipArrayFixedNext_3
-    return offset
-end
-
-RELIABLE_SKIP[1] = Skip_Net_Booleans_reliable_1
-
-function Net_Booleans_reliable_1.Fire(data: { boolean }): boolean
-    local arrayLen_1 = #data
+function Net_Booleans_reliable_1.Fire(p_data: { boolean }): boolean
+    local arrayLen_1 = #p_data
     if arrayLen_1 ~= 1000 then
         error(ERR_SCHEMA)
     end
     local __nr_totalSize = 126
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -387,14 +497,14 @@ function Net_Booleans_reliable_1.Fire(data: { boolean }): boolean
     local boolIndex_3 = 1
     for _ = 1, 1000 // 8 do
         writeu8(__nr_payload, __nr_p,
-            (if data[boolIndex_3] then 1 else 0) +
-            (if data[boolIndex_3 + 1] then 2 else 0) +
-            (if data[boolIndex_3 + 2] then 4 else 0) +
-            (if data[boolIndex_3 + 3] then 8 else 0) +
-            (if data[boolIndex_3 + 4] then 16 else 0) +
-            (if data[boolIndex_3 + 5] then 32 else 0) +
-            (if data[boolIndex_3 + 6] then 64 else 0) +
-            (if data[boolIndex_3 + 7] then 128 else 0)
+            (if p_data[boolIndex_3] then 1 else 0) +
+            (if p_data[boolIndex_3 + 1] then 2 else 0) +
+            (if p_data[boolIndex_3 + 2] then 4 else 0) +
+            (if p_data[boolIndex_3 + 3] then 8 else 0) +
+            (if p_data[boolIndex_3 + 4] then 16 else 0) +
+            (if p_data[boolIndex_3 + 5] then 32 else 0) +
+            (if p_data[boolIndex_3 + 6] then 64 else 0) +
+            (if p_data[boolIndex_3 + 7] then 128 else 0)
         )
         boolIndex_3 += 8
         __nr_p += 1
@@ -402,7 +512,7 @@ function Net_Booleans_reliable_1.Fire(data: { boolean }): boolean
     if boolIndex_3 <= 1000 then
         local boolByte_4, boolMask_5 = 0, 1
         for boolIndex_3 = boolIndex_3, 1000 do
-            if data[boolIndex_3] then boolByte_4 += boolMask_5 end
+            if p_data[boolIndex_3] then boolByte_4 += boolMask_5 end
             boolMask_5 *= 2
         end
         writeu8(__nr_payload, __nr_p, boolByte_4)
@@ -421,62 +531,17 @@ do
 local Net_Entities_reliable_2: Net_Entities_reliable_ClientApi = {} :: Net_Entities_reliable_ClientApi
 local MESSAGE_ID_Net_Entities_reliable_2 = 2
 
-local function Encode_Net_Entities_reliable_2(data)
-    local arrayLen_1 = #data
-    if arrayLen_1 ~= 100 then
-        error(ERR_SCHEMA)
-    end
-    local totalSize = 601
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_Entities_reliable_2)
-    local offset = 1
-    for arrayIndex_2 = 1, 100 do
-        writeu8(payload, offset, data[arrayIndex_2].id)
-        offset += 1
-        writeu8(payload, offset, data[arrayIndex_2].x)
-        offset += 1
-        writeu8(payload, offset, data[arrayIndex_2].y)
-        offset += 1
-        writeu8(payload, offset, data[arrayIndex_2].z)
-        offset += 1
-        writeu8(payload, offset, data[arrayIndex_2].orientation)
-        offset += 1
-        writeu8(payload, offset, data[arrayIndex_2].animation)
-        offset += 1
-    end
-    return payload
-end
-
 local Handler_Net_Entities_reliable_2: ((data: { BenchEntity }) -> ())? = nil
 local HandlerToken_Net_Entities_reliable_2 = 0
 
-local function Skip_Net_Entities_reliable_2(payload, payloadLength, offset, decodeBudget)
-    decodeBudget = decodeBudget or { remaining = MaxDecodeWork }
-    local skipArrayCount_1 = 100
-    if skipArrayCount_1 < 100 then
-        error(ERR_SCHEMA)
-    end
-    decodeBudget.remaining -= skipArrayCount_1
-    if decodeBudget.remaining < 0 then error(ERR_BOUNDS) end
-    local skipArrayFixedNext_3 = offset + 600
-    if skipArrayFixedNext_3 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    offset = skipArrayFixedNext_3
-    return offset
-end
-
-RELIABLE_SKIP[2] = Skip_Net_Entities_reliable_2
-
-function Net_Entities_reliable_2.Fire(data: { BenchEntity }): boolean
-    local arrayLen_1 = #data
+function Net_Entities_reliable_2.Fire(p_data: { BenchEntity }): boolean
+    local arrayLen_1 = #p_data
     if arrayLen_1 ~= 100 then
         error(ERR_SCHEMA)
     end
     local __nr_totalSize = 601
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -496,17 +561,17 @@ function Net_Entities_reliable_2.Fire(data: { BenchEntity }): boolean
     writeu8(__nr_payload, __nr_base, MESSAGE_ID_Net_Entities_reliable_2)
     local __nr_p = __nr_base + 1
     for arrayIndex_2 = 1, 100 do
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].id)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].id)
         __nr_p += 1
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].x)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].x)
         __nr_p += 1
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].y)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].y)
         __nr_p += 1
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].z)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].z)
         __nr_p += 1
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].orientation)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].orientation)
         __nr_p += 1
-        writeu8(__nr_payload, __nr_p, data[arrayIndex_2].animation)
+        writeu8(__nr_payload, __nr_p, p_data[arrayIndex_2].animation)
         __nr_p += 1
     end
     RELIABLE_CURSOR = __nr_required
@@ -522,76 +587,23 @@ do
 local Net_Vectors_reliable_3: Net_Vectors_reliable_ClientApi = {} :: Net_Vectors_reliable_ClientApi
 local MESSAGE_ID_Net_Vectors_reliable_3 = 3
 
-local function Encode_Net_Vectors_reliable_3(data)
-    local prefixSize = 0
-    local varSize = 0
-    local arrayLen_1 = #data
-    if arrayLen_1 ~= 100 then
-        error(ERR_SCHEMA)
-    end
-    for arrayIndex_2 = 1, arrayLen_1 do
-        local vectorValue_4 = data[arrayIndex_2]
-        varSize += 12
-    end
-    local totalSize = 1 + prefixSize + varSize
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_Vectors_reliable_3)
-    local prefixOffset = 1
-    local fixedOffset = prefixOffset + prefixSize
-    local varOffset = fixedOffset
-    for arrayIndex_5 = 1, 100 do
-        local vectorValue_6 = data[arrayIndex_5]
-        writef32(payload, varOffset, vectorValue_6.X)
-        varOffset += 4
-        writef32(payload, varOffset, vectorValue_6.Y)
-        varOffset += 4
-        writef32(payload, varOffset, vectorValue_6.Z)
-        varOffset += 4
-    end
-    return payload
-end
-
 local Handler_Net_Vectors_reliable_3: ((data: { Vector3 }) -> ())? = nil
 local HandlerToken_Net_Vectors_reliable_3 = 0
 
-local function Skip_Net_Vectors_reliable_3(payload, payloadLength, offset, decodeBudget)
-    decodeBudget = decodeBudget or { remaining = MaxDecodeWork }
-    local prefixCursor_1 = offset
-    local fixedCursor_2 = prefixCursor_1
-    local varCursor_3 = fixedCursor_2
-    if varCursor_3 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    decodeBudget.remaining -= 100
-    if decodeBudget.remaining < 0 then error(ERR_BOUNDS) end
-    for skipArrayIndex_4 = 1, 100 do
-        local skipVectorNext_5 = varCursor_3 + 12
-        if skipVectorNext_5 > payloadLength then
-            error(ERR_BOUNDS)
-        end
-        varCursor_3 = skipVectorNext_5
-    end
-    offset = varCursor_3
-    return offset
-end
-
-RELIABLE_SKIP[3] = Skip_Net_Vectors_reliable_3
-
-function Net_Vectors_reliable_3.Fire(data: { Vector3 }): boolean
+function Net_Vectors_reliable_3.Fire(p_data: { Vector3 }): boolean
     local __nr_prefixSize = 0
     local __nr_varSize = 0
-    local arrayLen_1 = #data
+    local arrayLen_1 = #p_data
     if arrayLen_1 ~= 100 then
         error(ERR_SCHEMA)
     end
     for arrayIndex_2 = 1, arrayLen_1 do
-        local vectorValue_4 = data[arrayIndex_2]
-        __nr_varSize += 12
+        local vectorValue_4 = p_data[arrayIndex_2]
+        __nr_varSize += 6
     end
     local __nr_totalSize = 1 + __nr_prefixSize + __nr_varSize
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -613,13 +625,13 @@ function Net_Vectors_reliable_3.Fire(data: { Vector3 }): boolean
     local __nr_fixed = __nr_prefix + __nr_prefixSize
     local __nr_var = __nr_fixed
     for arrayIndex_5 = 1, 100 do
-        local vectorValue_6 = data[arrayIndex_5]
-        writef32(__nr_payload, __nr_var, vectorValue_6.X)
-        __nr_var += 4
-        writef32(__nr_payload, __nr_var, vectorValue_6.Y)
-        __nr_var += 4
-        writef32(__nr_payload, __nr_var, vectorValue_6.Z)
-        __nr_var += 4
+        local vectorValue_6 = p_data[arrayIndex_5]
+        writef16(__nr_payload, __nr_var, vectorValue_6.X)
+        __nr_var += 2
+        writef16(__nr_payload, __nr_var, vectorValue_6.Y)
+        __nr_var += 2
+        writef16(__nr_payload, __nr_var, vectorValue_6.Z)
+        __nr_var += 2
     end
     RELIABLE_CURSOR = __nr_required
     RELIABLE_QUEUE_SIZE += 1
@@ -634,85 +646,18 @@ do
 local Net_Strings_reliable_4: Net_Strings_reliable_ClientApi = {} :: Net_Strings_reliable_ClientApi
 local MESSAGE_ID_Net_Strings_reliable_4 = 4
 
-local function Encode_Net_Strings_reliable_4(data)
-    local prefixSize = 0
-    local varSize = 0
-    local arrayLen_1 = #data
-    if arrayLen_1 ~= 100 then
-        error(ERR_SCHEMA)
-    end
-    for arrayIndex_2 = 1, arrayLen_1 do
-        local stringLen_4 = #data[arrayIndex_2]
-        if stringLen_4 < 8 then
-            error(ERR_SCHEMA)
-        end
-        if stringLen_4 > 32 then
-            error(ERR_SCHEMA)
-        end
-        varSize += 1 + stringLen_4
-    end
-    local totalSize = 1 + prefixSize + varSize
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_Strings_reliable_4)
-    local prefixOffset = 1
-    local fixedOffset = prefixOffset + prefixSize
-    local varOffset = fixedOffset
-    for arrayIndex_5 = 1, 100 do
-        local stringLen_6 = #data[arrayIndex_5]
-        local stringBase_7 = varOffset
-        writeu8(payload, stringBase_7, (stringLen_6 - 8))
-        writestring(payload, stringBase_7 + 1, data[arrayIndex_5])
-        varOffset = stringBase_7 + 1 + stringLen_6
-    end
-    return payload
-end
-
 local Handler_Net_Strings_reliable_4: ((data: { string }) -> ())? = nil
 local HandlerToken_Net_Strings_reliable_4 = 0
 
-local function Skip_Net_Strings_reliable_4(payload, payloadLength, offset, decodeBudget)
-    decodeBudget = decodeBudget or { remaining = MaxDecodeWork }
-    local prefixCursor_1 = offset
-    local fixedCursor_2 = prefixCursor_1
-    local varCursor_3 = fixedCursor_2
-    if varCursor_3 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    decodeBudget.remaining -= 100
-    if decodeBudget.remaining < 0 then error(ERR_BOUNDS) end
-    for skipArrayIndex_4 = 1, 100 do
-        local lengthNext_7 = varCursor_3 + 1
-        if lengthNext_7 > payloadLength then error(ERR_BOUNDS) end
-        local skipStringLen_5 = readu8(payload, varCursor_3) + 8
-        varCursor_3 = lengthNext_7
-        if skipStringLen_5 < 8 then
-            error(ERR_SCHEMA)
-        end
-        if skipStringLen_5 > 32 then
-            error(ERR_SCHEMA)
-        end
-        local skipStringNext_6 = varCursor_3 + skipStringLen_5
-        if skipStringNext_6 > payloadLength then
-            error(ERR_BOUNDS)
-        end
-        varCursor_3 = skipStringNext_6
-    end
-    offset = varCursor_3
-    return offset
-end
-
-RELIABLE_SKIP[4] = Skip_Net_Strings_reliable_4
-
-function Net_Strings_reliable_4.Fire(data: { string }): boolean
+function Net_Strings_reliable_4.Fire(p_data: { string }): boolean
     local __nr_prefixSize = 0
     local __nr_varSize = 0
-    local arrayLen_1 = #data
+    local arrayLen_1 = #p_data
     if arrayLen_1 ~= 100 then
         error(ERR_SCHEMA)
     end
     for arrayIndex_2 = 1, arrayLen_1 do
-        local stringLen_4 = #data[arrayIndex_2]
+        local stringLen_4 = #p_data[arrayIndex_2]
         if stringLen_4 < 8 then
             error(ERR_SCHEMA)
         end
@@ -722,8 +667,8 @@ function Net_Strings_reliable_4.Fire(data: { string }): boolean
         __nr_varSize += 1 + stringLen_4
     end
     local __nr_totalSize = 1 + __nr_prefixSize + __nr_varSize
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -745,10 +690,10 @@ function Net_Strings_reliable_4.Fire(data: { string }): boolean
     local __nr_fixed = __nr_prefix + __nr_prefixSize
     local __nr_var = __nr_fixed
     for arrayIndex_5 = 1, 100 do
-        local stringLen_6 = #data[arrayIndex_5]
+        local stringLen_6 = #p_data[arrayIndex_5]
         local stringBase_7 = __nr_var
         writeu8(__nr_payload, stringBase_7, (stringLen_6 - 8))
-        writestring(__nr_payload, stringBase_7 + 1, data[arrayIndex_5])
+        writestring(__nr_payload, stringBase_7 + 1, p_data[arrayIndex_5])
         __nr_var = stringBase_7 + 1 + stringLen_6
     end
     RELIABLE_CURSOR = __nr_required
@@ -764,116 +709,25 @@ do
 local Net_Mixed_reliable_5: Net_Mixed_reliable_ClientApi = {} :: Net_Mixed_reliable_ClientApi
 local MESSAGE_ID_Net_Mixed_reliable_5 = 5
 
-local function Encode_Net_Mixed_reliable_5(data)
-    local prefixSize = 0
-    local varSize = 0
-    local vectorValue_1 = data.position
-    varSize += 12
-    local vectorValue_2 = data.velocity
-    varSize += 12
-    local stringLen_3 = #data.name
-    if stringLen_3 > 32 then
-        error(ERR_SCHEMA)
-    end
-    prefixSize += 1
-    varSize += stringLen_3
-    local totalSize = 1 + prefixSize + 5 + varSize
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_Mixed_reliable_5)
-    local prefixOffset = 1
-    local fixedOffset = prefixOffset + prefixSize
-    local varOffset = fixedOffset + 5
-    writeu8(payload, fixedOffset, data.id)
-    fixedOffset += 1
-    writeu8(payload, fixedOffset, data.health)
-    fixedOffset += 1
-    local vectorValue_4 = data.position
-    writef32(payload, varOffset, vectorValue_4.X)
-    varOffset += 4
-    writef32(payload, varOffset, vectorValue_4.Y)
-    varOffset += 4
-    writef32(payload, varOffset, vectorValue_4.Z)
-    varOffset += 4
-    local vectorValue_5 = data.velocity
-    writef32(payload, varOffset, vectorValue_5.X)
-    varOffset += 4
-    writef32(payload, varOffset, vectorValue_5.Y)
-    varOffset += 4
-    writef32(payload, varOffset, vectorValue_5.Z)
-    varOffset += 4
-    writeu8(payload, prefixOffset, stringLen_3)
-    prefixOffset += 1
-    writestring(payload, varOffset, data.name)
-    varOffset += stringLen_3
-    writeu8(payload, fixedOffset, data.isRunning and 1 or 0)
-    fixedOffset += 1
-    writeu8(payload, fixedOffset, data.animation)
-    fixedOffset += 1
-    writeu8(payload, fixedOffset, data.team)
-    fixedOffset += 1
-    return payload
-end
-
-local Handler_Net_Mixed_reliable_5: ((data_id: u8, data_health: u8, data_position: Vector3, data_velocity: Vector3, data_name: string, data_isRunning: boolean, data_animation: u8, data_team: u8) -> ())? = nil
+local Handler_Net_Mixed_reliable_5: ((data: BenchMixed) -> ())? = nil
 local HandlerToken_Net_Mixed_reliable_5 = 0
 
-local function Skip_Net_Mixed_reliable_5(payload, payloadLength, offset, decodeBudget)
-    local prefixCursor_1 = offset
-    local lengthNext_3 = prefixCursor_1 + 1
-    if lengthNext_3 > payloadLength then error(ERR_BOUNDS) end
-    local stringLen_2 = readu8(payload, prefixCursor_1)
-    prefixCursor_1 = lengthNext_3
-    if stringLen_2 > 32 then
-        error(ERR_SCHEMA)
-    end
-    local fixedCursor_4 = prefixCursor_1
-    local varCursor_5 = fixedCursor_4 + 5
-    if varCursor_5 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    fixedCursor_4 += 1
-    fixedCursor_4 += 1
-    local skipVectorNext_6 = varCursor_5 + 12
-    if skipVectorNext_6 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    varCursor_5 = skipVectorNext_6
-    local skipVectorNext_7 = varCursor_5 + 12
-    if skipVectorNext_7 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    varCursor_5 = skipVectorNext_7
-    local skipStringNext_8 = varCursor_5 + stringLen_2
-    if skipStringNext_8 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    varCursor_5 = skipStringNext_8
-    fixedCursor_4 += 1
-    fixedCursor_4 += 1
-    fixedCursor_4 += 1
-    offset = varCursor_5
-    return offset
-end
-
-RELIABLE_SKIP[5] = Skip_Net_Mixed_reliable_5
-
-function Net_Mixed_reliable_5.Fire(data: BenchMixed): boolean
+function Net_Mixed_reliable_5.Fire(p_data: BenchMixed): boolean
     local __nr_prefixSize = 0
     local __nr_varSize = 0
-    local vectorValue_1 = data.position
-    __nr_varSize += 12
-    local vectorValue_2 = data.velocity
-    __nr_varSize += 12
-    local stringLen_3 = #data.name
+    local vectorValue_1 = p_data.position
+    __nr_varSize += 6
+    local vectorValue_2 = p_data.velocity
+    __nr_varSize += 6
+    local stringLen_3 = #p_data.name
     if stringLen_3 > 32 then
         error(ERR_SCHEMA)
     end
     __nr_prefixSize += 1
     __nr_varSize += stringLen_3
     local __nr_totalSize = 1 + __nr_prefixSize + 5 + __nr_varSize
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -894,33 +748,33 @@ function Net_Mixed_reliable_5.Fire(data: BenchMixed): boolean
     local __nr_prefix = __nr_base + 1
     local __nr_fixed = __nr_prefix + __nr_prefixSize
     local __nr_var = __nr_fixed + 5
-    writeu8(__nr_payload, __nr_fixed, data.id)
+    writeu8(__nr_payload, __nr_fixed, p_data.id)
     __nr_fixed += 1
-    writeu8(__nr_payload, __nr_fixed, data.health)
+    writeu8(__nr_payload, __nr_fixed, p_data.health)
     __nr_fixed += 1
-    local vectorValue_4 = data.position
-    writef32(__nr_payload, __nr_var, vectorValue_4.X)
-    __nr_var += 4
-    writef32(__nr_payload, __nr_var, vectorValue_4.Y)
-    __nr_var += 4
-    writef32(__nr_payload, __nr_var, vectorValue_4.Z)
-    __nr_var += 4
-    local vectorValue_5 = data.velocity
-    writef32(__nr_payload, __nr_var, vectorValue_5.X)
-    __nr_var += 4
-    writef32(__nr_payload, __nr_var, vectorValue_5.Y)
-    __nr_var += 4
-    writef32(__nr_payload, __nr_var, vectorValue_5.Z)
-    __nr_var += 4
+    local vectorValue_4 = p_data.position
+    writef16(__nr_payload, __nr_var, vectorValue_4.X)
+    __nr_var += 2
+    writef16(__nr_payload, __nr_var, vectorValue_4.Y)
+    __nr_var += 2
+    writef16(__nr_payload, __nr_var, vectorValue_4.Z)
+    __nr_var += 2
+    local vectorValue_5 = p_data.velocity
+    writef16(__nr_payload, __nr_var, vectorValue_5.X)
+    __nr_var += 2
+    writef16(__nr_payload, __nr_var, vectorValue_5.Y)
+    __nr_var += 2
+    writef16(__nr_payload, __nr_var, vectorValue_5.Z)
+    __nr_var += 2
     writeu8(__nr_payload, __nr_prefix, stringLen_3)
     __nr_prefix += 1
-    writestring(__nr_payload, __nr_var, data.name)
+    writestring(__nr_payload, __nr_var, p_data.name)
     __nr_var += stringLen_3
-    writeu8(__nr_payload, __nr_fixed, data.isRunning and 1 or 0)
+    writeu8(__nr_payload, __nr_fixed, p_data.isRunning and 1 or 0)
     __nr_fixed += 1
-    writeu8(__nr_payload, __nr_fixed, data.animation)
+    writeu8(__nr_payload, __nr_fixed, p_data.animation)
     __nr_fixed += 1
-    writeu8(__nr_payload, __nr_fixed, data.team)
+    writeu8(__nr_payload, __nr_fixed, p_data.team)
     __nr_fixed += 1
     RELIABLE_CURSOR = __nr_required
     RELIABLE_QUEUE_SIZE += 1
@@ -935,35 +789,13 @@ do
 local Net_SingleValue_reliable_6: Net_SingleValue_reliable_ClientApi = {} :: Net_SingleValue_reliable_ClientApi
 local MESSAGE_ID_Net_SingleValue_reliable_6 = 6
 
-local function Encode_Net_SingleValue_reliable_6(data)
-    local totalSize = 2
-    if totalSize > MaxBatchBytes then error(ERR_BOUNDS) end
-    local payload = create(totalSize)
-    writeu8(payload, 0, MESSAGE_ID_Net_SingleValue_reliable_6)
-    local offset = 1
-    local fixedWriteBase_1 = offset
-    writeu8(payload, fixedWriteBase_1, data)
-    return payload
-end
-
 local Handler_Net_SingleValue_reliable_6: ((data: u8) -> ())? = nil
 local HandlerToken_Net_SingleValue_reliable_6 = 0
 
-local function Skip_Net_SingleValue_reliable_6(payload, payloadLength, offset, decodeBudget)
-    local skipNext_1 = offset + 1
-    if skipNext_1 > payloadLength then
-        error(ERR_BOUNDS)
-    end
-    offset = skipNext_1
-    return offset
-end
-
-RELIABLE_SKIP[6] = Skip_Net_SingleValue_reliable_6
-
-function Net_SingleValue_reliable_6.Fire(data: u8): boolean
+function Net_SingleValue_reliable_6.Fire(p_data: u8): boolean
     local __nr_totalSize = 2
-    if __nr_totalSize > MaxBatchBytes then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
-    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize > MaxBatchBytes then FlushReliable() end
+    if __nr_totalSize > (MaxBatchBytes - 1) then RELIABLE_DROPPED += 1; ReportError("NetRay outgoing message exceeds byte limit"); return false end
+    if RELIABLE_QUEUE_SIZE >= MAX_BATCH_MESSAGES or RELIABLE_CURSOR + __nr_totalSize + RELIABLE_QUEUE_SIZE + 1 > MaxBatchBytes then FlushReliable() end
     local __nr_base = RELIABLE_CURSOR
     local __nr_required = __nr_base + __nr_totalSize
     if __nr_required > RELIABLE_ARENA_CAPACITY then
@@ -983,7 +815,7 @@ function Net_SingleValue_reliable_6.Fire(data: u8): boolean
     writeu8(__nr_payload, __nr_base, MESSAGE_ID_Net_SingleValue_reliable_6)
     local __nr_p = __nr_base + 1
     local fixedWriteBase_1 = __nr_p
-    writeu8(__nr_payload, fixedWriteBase_1, data)
+    writeu8(__nr_payload, fixedWriteBase_1, p_data)
     RELIABLE_CURSOR = __nr_required
     RELIABLE_QUEUE_SIZE += 1
     RELIABLE_ENDS[RELIABLE_QUEUE_SIZE] = __nr_required
@@ -1145,17 +977,14 @@ SingleValue = APIs[6],
 
 Net.StepReplication = StepReplication
 Net.Stats = Stats
--- Satset benchmark patch: debug stats hook for the benchmark runner, read by
--- name (clientSendCalls, clientRawBytes), matching the June v0.1.1 surface.
-local NetDebug = Net :: any
-NetDebug.resetDebugStats = function()
-	DebugStats.clientSendCalls = 0
-	DebugStats.clientRawBytes = 0
+Net.resetDebugStats = function()
+	__satsetDebugStats.clientSendCalls = 0
+	__satsetDebugStats.clientRawBytes = 0
 end
-NetDebug.getDebugStats = function()
+Net.getDebugStats = function()
 	return {
-		clientSendCalls = DebugStats.clientSendCalls,
-		clientRawBytes = DebugStats.clientRawBytes,
+		clientSendCalls = __satsetDebugStats.clientSendCalls,
+		clientRawBytes = __satsetDebugStats.clientRawBytes,
 	}
 end
 local NetTyped: NetRoot = Net
