@@ -130,4 +130,94 @@ serverSend(
 )
 assert(#updates == 2, "an unknown channel id reached the subscriber")
 
+local function destroyFrame(channelId: number, entityId: number, totalLen: number?): buffer
+	local b = buffer.create(totalLen or 9)
+	buffer.writeu8(b, 0, channelId)
+	buffer.writeu32(b, 1, entityId)
+	buffer.writeu32(b, 5, 0)
+	return b
+end
+
+local removedIds: { number } = {}
+local clientDef = Channel._getRegistry()[1]
+local subDuringRemovalConn: any = nil
+local remConn1: any = nil
+remConn1 = ClientHealth:onRemoved(function(entityId: number)
+	assert(clientDef.clientState[entityId] == nil, "clientState was not cleared before onRemoved")
+	table.insert(removedIds, entityId)
+	remConn1:Disconnect()
+end)
+
+-- malformed mask == 0 frames (len ~= 9) get dropped
+serverSend(true, destroyFrame(1, 42, 10))
+serverSend(true, buffer.create(8))
+assert(clientDef.clientState[42] ~= nil, "malformed destroy cleared live clientState")
+assert(#removedIds == 0, "malformed destroy triggered onRemoved")
+assert(#updates == 2, "malformed destroy triggered subscribe")
+
+-- valid 9-byte tombstone clears clientState and notifies onRemoved once
+serverSend(true, destroyFrame(1, 42))
+assert(clientDef.clientState[42] == nil, "valid destroy did not free clientState")
+assert(#removedIds == 1 and removedIds[1] == 42, "valid destroy did not notify onRemoved")
+assert(#updates == 2, "valid destroy triggered subscribe")
+
+-- duplicate or unknown tombstones do nothing
+local duplicateRemoved = 0
+local dupConn = ClientHealth:onRemoved(function()
+	duplicateRemoved += 1
+end)
+serverSend(true, destroyFrame(1, 42))
+serverSend(true, destroyFrame(1, 999))
+assert(duplicateRemoved == 0, "duplicate or unknown tombstone triggered onRemoved")
+dupConn:Disconnect()
+
+-- error isolation and cross-list disconnect safety
+local warnings: { string } = {}
+local origWarn = env.warn
+env.warn = function(msg: any)
+	table.insert(warnings, tostring(msg))
+end
+
+local subHits = 0
+local remHits = 0
+local subConn: any = nil
+local remErrConn = ClientHealth:onRemoved(function()
+	if subConn then
+		subConn:Disconnect()
+	end
+	error("boom removal")
+end)
+local remAfterErrConn = ClientHealth:onRemoved(function()
+	remHits += 1
+end)
+subConn = ClientHealth:subscribe(function()
+	subHits += 1
+	if subDuringRemovalConn then
+		subDuringRemovalConn:Disconnect()
+	end
+end)
+local remCheckSub = ClientHealth:onRemoved(function()
+	-- disconnected during subscribe dispatch
+end)
+subDuringRemovalConn = remCheckSub
+
+serverSend(true, frame(55, 0xFFFFFFFF, 66))
+assert(subHits == 1, "subscribe did not run before removal disconnect")
+serverSend(true, destroyFrame(1, 55))
+env.warn = origWarn
+
+assert(remHits == 1, "error in first onRemoved listener blocked second listener")
+assert(
+	#warnings == 1 and string.find(warnings[1], "removal subscriber error", 1, true) ~= nil,
+	"missing removal error warn"
+)
+assert(clientDef.clientState[55] == nil, "clientState[55] not freed after erroring listener")
+
+-- subConn was disconnected inside onRemoved so next update skips it
+serverSend(true, frame(56, 0xFFFFFFFF, 77))
+assert(subHits == 1, "subConn disconnected during onRemoved still ran")
+
+remErrConn:Disconnect()
+remAfterErrConn:Disconnect()
+
 print("channel client mount tests passed")

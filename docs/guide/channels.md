@@ -43,7 +43,13 @@ entity:set("health", 95)
 PlayerState:subscribe(function(entityId, state)
     print("Entity " .. entityId .. " health: " .. state.health)
 end)
+
+PlayerState:onRemoved(function(entityId)
+    print("Entity " .. entityId .. " removed")
+end)
 ```
+
+Calling `entity:destroy()` on a synced entity sends a 9-byte reliable removal message (`mask == 0`) on the next flush, even when the channel uses `unreliable = true`. Clients delete the stored entity buffer before invoking `:onRemoved()` listeners.
 
 > [!NOTE]
 > Channels write server-side state into a buffer and mark a bitmask. Client subscribers still receive a normal table, because that is the public API boundary.
