@@ -45,9 +45,10 @@ local SchemaCompiler = {}
 
 -- [ Private ]
 
--- arrays, maps, optionals, structs, and custom types stay false so Packet keeps pcall around them
+-- arrays (except built-ins marked _decodeSafe), maps, optionals, structs, and custom types stay false so Packet keeps pcall around them
 local function isDecodeSafeType(typeInfo: Types.Type<any>): boolean
-	return typeInfo == Types.u8
+	return typeInfo._decodeSafe == true
+		or typeInfo == Types.u8
 		or typeInfo == Types.u16
 		or typeInfo == Types.u32
 		or typeInfo == Types.i8
@@ -142,6 +143,48 @@ local function buildFixedEncoder(fields: { FieldDef }): (b: buffer, offset: numb
 			write2(b, offset + off2, data[name2])
 			write3(b, offset + off3, data[name3])
 		end
+	elseif count == 4 then
+		local f1, f2, f3, f4 = fields[1], fields[2], fields[3], fields[4]
+		local name1, write1 = f1.name, f1.type.write
+		local name2, write2, off2 = f2.name, f2.type.write, f2.offset
+		local name3, write3, off3 = f3.name, f3.type.write, f3.offset
+		local name4, write4, off4 = f4.name, f4.type.write, f4.offset
+		return function(b: buffer, offset: number, data: { [string]: any })
+			write1(b, offset, data[name1])
+			write2(b, offset + off2, data[name2])
+			write3(b, offset + off3, data[name3])
+			write4(b, offset + off4, data[name4])
+		end
+	elseif count == 5 then
+		local f1, f2, f3, f4, f5 = fields[1], fields[2], fields[3], fields[4], fields[5]
+		local name1, write1 = f1.name, f1.type.write
+		local name2, write2, off2 = f2.name, f2.type.write, f2.offset
+		local name3, write3, off3 = f3.name, f3.type.write, f3.offset
+		local name4, write4, off4 = f4.name, f4.type.write, f4.offset
+		local name5, write5, off5 = f5.name, f5.type.write, f5.offset
+		return function(b: buffer, offset: number, data: { [string]: any })
+			write1(b, offset, data[name1])
+			write2(b, offset + off2, data[name2])
+			write3(b, offset + off3, data[name3])
+			write4(b, offset + off4, data[name4])
+			write5(b, offset + off5, data[name5])
+		end
+	elseif count == 6 then
+		local f1, f2, f3, f4, f5, f6 = fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]
+		local name1, write1 = f1.name, f1.type.write
+		local name2, write2, off2 = f2.name, f2.type.write, f2.offset
+		local name3, write3, off3 = f3.name, f3.type.write, f3.offset
+		local name4, write4, off4 = f4.name, f4.type.write, f4.offset
+		local name5, write5, off5 = f5.name, f5.type.write, f5.offset
+		local name6, write6, off6 = f6.name, f6.type.write, f6.offset
+		return function(b: buffer, offset: number, data: { [string]: any })
+			write1(b, offset, data[name1])
+			write2(b, offset + off2, data[name2])
+			write3(b, offset + off3, data[name3])
+			write4(b, offset + off4, data[name4])
+			write5(b, offset + off5, data[name5])
+			write6(b, offset + off6, data[name6])
+		end
 	end
 
 	local names = table.create(count)
@@ -235,6 +278,66 @@ local function buildFixedTableDecoder(
 				[name1] = read1(b, offset),
 				[name2] = read2(b, offset + off2),
 				[name3] = read3(b, offset + off3),
+			},
+				totalFixed
+		end
+	elseif count == 4 then
+		local f1, f2, f3, f4 = fields[1], fields[2], fields[3], fields[4]
+		local name1, read1 = f1.name, f1.type.read
+		local name2, read2, off2 = f2.name, f2.type.read, f2.offset
+		local name3, read3, off3 = f3.name, f3.type.read, f3.offset
+		local name4, read4, off4 = f4.name, f4.type.read, f4.offset
+		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
+				return nil, 0
+			end
+			return {
+				[name1] = read1(b, offset),
+				[name2] = read2(b, offset + off2),
+				[name3] = read3(b, offset + off3),
+				[name4] = read4(b, offset + off4),
+			},
+				totalFixed
+		end
+	elseif count == 5 then
+		local f1, f2, f3, f4, f5 = fields[1], fields[2], fields[3], fields[4], fields[5]
+		local name1, read1 = f1.name, f1.type.read
+		local name2, read2, off2 = f2.name, f2.type.read, f2.offset
+		local name3, read3, off3 = f3.name, f3.type.read, f3.offset
+		local name4, read4, off4 = f4.name, f4.type.read, f4.offset
+		local name5, read5, off5 = f5.name, f5.type.read, f5.offset
+		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
+				return nil, 0
+			end
+			return {
+				[name1] = read1(b, offset),
+				[name2] = read2(b, offset + off2),
+				[name3] = read3(b, offset + off3),
+				[name4] = read4(b, offset + off4),
+				[name5] = read5(b, offset + off5),
+			},
+				totalFixed
+		end
+	elseif count == 6 then
+		local f1, f2, f3, f4, f5, f6 = fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]
+		local name1, read1 = f1.name, f1.type.read
+		local name2, read2, off2 = f2.name, f2.type.read, f2.offset
+		local name3, read3, off3 = f3.name, f3.type.read, f3.offset
+		local name4, read4, off4 = f4.name, f4.type.read, f4.offset
+		local name5, read5, off5 = f5.name, f5.type.read, f5.offset
+		local name6, read6, off6 = f6.name, f6.type.read, f6.offset
+		return function(b: buffer, offset: number, bufLen: number): ({ [string]: any }?, number)
+			if not (offset >= 0 and offset + totalFixed <= bufLen) then
+				return nil, 0
+			end
+			return {
+				[name1] = read1(b, offset),
+				[name2] = read2(b, offset + off2),
+				[name3] = read3(b, offset + off3),
+				[name4] = read4(b, offset + off4),
+				[name5] = read5(b, offset + off5),
+				[name6] = read6(b, offset + off6),
 			},
 				totalFixed
 		end

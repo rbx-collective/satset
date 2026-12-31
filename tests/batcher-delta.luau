@@ -1938,4 +1938,213 @@ do
 	end
 end
 
+-- Scenario 11: Fused 4x4 sub+transpose and untranspose+add/xor parity (debugGc off vs on)
+do
+	local TRANS_SUB = bit32.bor(
+		RELIABLE_TRACKED_FLAG,
+		bit32.bor(RELIABLE_DELTA_FLAG, bit32.bor(RELIABLE_SUB_FLAG, RELIABLE_TRANSPOSED_FLAG))
+	)
+	local TRANS_XOR = bit32.bor(RELIABLE_TRACKED_FLAG, bit32.bor(RELIABLE_DELTA_FLAG, RELIABLE_TRANSPOSED_FLAG))
+
+	local function cloneBuffer(src: buffer): buffer
+		local copy = buffer.create(buffer.len(src))
+		buffer.copy(copy, 0, src, 0, buffer.len(src))
+		return copy
+	end
+
+	local function makeRawSchema(len: number)
+		return {
+			raw = {
+				read = function(b: buffer, c: number)
+					return buffer.readstring(b, c, len)
+				end,
+				write = function(b: buffer, c: number, v: string)
+					buffer.writestring(b, c, v, len)
+				end,
+				size = len,
+				getSize = function()
+					return len
+				end,
+				isFixed = true,
+			} :: any,
+		}
+	end
+
+	local function buffersEqual(a: buffer, b: buffer): boolean
+		if buffer.len(a) ~= buffer.len(b) then
+			return false
+		end
+		for i = 0, buffer.len(a) - 1 do
+			if buffer.readu8(a, i) ~= buffer.readu8(b, i) then
+				return false
+			end
+		end
+		return true
+	end
+
+	-- 11a: Prime rows/cols (17x31=527 and 19x29=551) so both tail-row and tail-col loops run
+	for _, shape in { { rows = 17, width = 31 }, { rows = 19, width = 29 } } do
+		local pkt = Packet.definePacket({
+			name = `FusedOdd_{shape.rows}x{shape.width}`,
+			schema = makeRawSchema(shape.width),
+			reliable = true,
+		})
+
+		local function runMode(gcOn: boolean)
+			Batcher.setDebugGcEnabled(gcOn)
+			Batcher.resetDebugStats()
+			local p = { name = `fused_{shape.rows}_{shape.width}_{gcOn}` }
+			table.insert(currentPlayers, p)
+			local frames = {}
+			for f = 1, 3 do
+				local rows = table.create(shape.rows)
+				for r = 1, shape.rows do
+					local bytes = table.create(shape.width)
+					for c = 1, shape.width do
+						bytes[c] = string.char((r * 13 + c * 7 + f * 3) % 256)
+					end
+					rows[r] = table.concat(bytes)
+				end
+				frames[f] = rows
+			end
+			-- Frame 3 identical to Frame 2 to verify static all-zero clears TRANSPOSED flag
+			frames[4] = frames[3]
+
+			local caps = {}
+			for f = 1, 4 do
+				for r = 1, shape.rows do
+					pkt:fireClient(p, { raw = frames[f][r] })
+				end
+				caps[f] = captures[flush()]
+			end
+
+			local decodedCaps = {}
+			for f = 1, 4 do
+				decodedCaps[f] = cloneBuffer(caps[f].bytes)
+				assert(Batcher.decodeClientReliablePayload(p, decodedCaps[f]), `fused f{f} decode failed`)
+				local seen = {}
+				Batcher.processBatch(decodedCaps[f], p, function(_pid: number, b: buffer, off: number): number?
+					table.insert(seen, buffer.readstring(b, off, shape.width))
+					return shape.width
+				end)
+				assert(#seen == shape.rows, `fused f{f} count {#seen} ~= {shape.rows}`)
+				for r = 1, shape.rows do
+					assert(seen[r] == frames[f][r], `fused f{f} row {r} mismatch`)
+				end
+			end
+			Batcher.setDebugGcEnabled(true)
+			return caps
+		end
+
+		local onCaps = runMode(true)
+		local offCaps = runMode(false)
+		for f = 1, 4 do
+			assert(onCaps[f].flags == offCaps[f].flags, `fused flags drift f{f}`)
+			assert(buffersEqual(onCaps[f].bytes, offCaps[f].bytes), `fused wire drift f{f}`)
+		end
+		-- Frame 2 & 3 transpose; Frame 4 (identical) stays non-transposed
+		assert(offCaps[2].flags == TRANS_SUB, "fused odd f2 must transpose")
+		assert(offCaps[3].flags == TRANS_SUB, "fused odd f3 must transpose")
+		assert(
+			bit32.band(offCaps[4].flags, RELIABLE_TRANSPOSED_FLAG) == 0,
+			"static all-zero frame must keep TRANSPOSED flag off"
+		)
+	end
+
+	-- 11b: Text transpose parity (debugGcEnabled false vs true)
+	local TextFused = Packet.definePacket({
+		name = "FusedText",
+		schema = { msg = Types.string8 },
+		reliable = true,
+	})
+	local function runText(gcOn: boolean)
+		Batcher.setDebugGcEnabled(gcOn)
+		local p = { name = `fused_text_{gcOn}` }
+		table.insert(currentPlayers, p)
+		local caps = {}
+		local expected = {}
+		for f = 1, 3 do
+			local rows = table.create(25)
+			for r = 1, 25 do
+				rows[r] = string.format("Ent%06d: hp=%03d pos=%04d!", 100000 + r * 9, 100 + f, 2000 + r + f)
+				TextFused:fireClient(p, { msg = rows[r] })
+			end
+			expected[f] = rows
+			caps[f] = captures[flush()]
+		end
+		for f = 1, 3 do
+			local dec = cloneBuffer(caps[f].bytes)
+			assert(Batcher.decodeClientReliablePayload(p, dec), `fused text f{f} decode failed`)
+			local got = {}
+			Batcher.processBatch(dec, p, function(_pid: number, b: buffer, off: number): number?
+				local len = buffer.readu8(b, off)
+				table.insert(got, buffer.readstring(b, off + 1, len))
+				return 1 + len
+			end)
+			assert(#got == 25, `fused text f{f} count {#got}`)
+			for r = 1, 25 do
+				assert(got[r] == expected[f][r], `fused text f{f} row {r} mismatch`)
+			end
+		end
+		Batcher.setDebugGcEnabled(true)
+		return caps
+	end
+	local tOn = runText(true)
+	local tOff = runText(false)
+	assert(tOff[2].flags == TRANS_SUB, "fused text f2 must transpose sub")
+	assert(buffersEqual(tOn[2].bytes, tOff[2].bytes), "fused text f2 wire drift")
+	assert(buffersEqual(tOn[3].bytes, tOff[3].bytes), "fused text f3 wire drift")
+
+	-- 11c: Bitpacked XOR transpose parity (untransposeXorMatrixTo on odd 21x27)
+	local BitFused = Packet.definePacket({
+		name = "FusedBits",
+		schema = { flags = Types.array(Types.bool) },
+		reliable = true,
+	})
+	local function runBits(gcOn: boolean)
+		Batcher.setDebugGcEnabled(gcOn)
+		local p = { name = `fused_bits_{gcOn}` }
+		table.insert(currentPlayers, p)
+		local caps = {}
+		local expected = {}
+		for f = 1, 3 do
+			local rows = table.create(21)
+			for r = 1, 21 do
+				local bits = table.create(200)
+				for i = 1, 200 do
+					bits[i] = (i == f + r)
+				end
+				rows[r] = bits
+				BitFused:fireClient(p, { flags = bits })
+			end
+			expected[f] = rows
+			caps[f] = captures[flush()]
+		end
+		for f = 1, 3 do
+			local dec = cloneBuffer(caps[f].bytes)
+			assert(Batcher.decodeClientReliablePayload(p, dec), `fused bits f{f} decode failed`)
+			local idx = 0
+			Batcher.processBatch(dec, p, function(_pid: number, b: buffer, off: number): number?
+				idx += 1
+				local cnt = buffer.readu16(b, off)
+				assert(cnt == 200, "fused bits cnt mismatch")
+				for i = 1, 200 do
+					local byte = buffer.readu8(b, off + 2 + (i - 1) // 8)
+					local gotBit = bit32.btest(byte, bit32.lshift(1, (i - 1) % 8))
+					assert(gotBit == expected[f][idx][i], `fused bits f{f} r{idx} i{i} mismatch`)
+				end
+				return 2 + 25
+			end)
+			assert(idx == 21, `fused bits f{f} count {idx}`)
+		end
+		Batcher.setDebugGcEnabled(true)
+		return caps
+	end
+	local bOn = runBits(true)
+	local bOff = runBits(false)
+	assert(bOff[2].flags == TRANS_XOR, "fused bits f2 must transpose xor")
+	assert(buffersEqual(bOn[2].bytes, bOff[2].bytes), "fused bits f2 wire drift")
+	assert(buffersEqual(bOn[3].bytes, bOff[3].bytes), "fused bits f3 wire drift")
+end
+
 print("batcher delta tests pass")
