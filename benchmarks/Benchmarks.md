@@ -11,7 +11,7 @@ The two Studio suites answer different questions.
 - **Static.** Reuses the same payload for every event and frame. It measures repeated-data compression and stable batch reuse near Roblox's framing floor.
 - **Moving.** Changes payload values by frame and event slot. Vectors move, entity fields change, booleans flip, and strings rotate through changing suffixes. It is the better reference for active game state.
 
-**Headline result.** With public limits lifted, vector precision matched where supported, and opt-in delta modes enabled across rivals, **Moving bandwidth is a dead heat between BlinkBlox `v1.11.0` (`1.00x`) and Satset (`1.01x`)**. Across three-run medians, Satset wins `Vectors` (889.58 vs 891.38), `Booleans` (14.64 vs 14.94), and `Strings` (121.39 vs 121.98), while BlinkBlox wins `Mixed` (41.81 vs 42.26), `Entities` (68.96 vs 69.10), and `SingleValue` (2.81 vs 2.93). On **Static**, Satset ranks first overall on the published Run 3 (`1.03x` vs `1.06x` for BlinkBlox and `1.50x` for Warp; Warp spans `1.18x` to `1.50x`, median `1.45x`, across the three runs). In the **6-library headless CPU harness** (Apple M3, Luau `0.751 --codegen -O2`), Satset runs at **7.09 ms** total p50 against **15.71 ms** for BlinkBlox (**2.22x faster**), and posts lower Studio GC than BlinkBlox on 4 to 5 of 6 workloads in every run (Moving `5/6`, `4/6`, `4/6`; Static `5/6`, `5/6`, `5/6`).
+**Headline result.** With public limits lifted, vector precision matched where supported, and opt-in delta modes enabled across rivals, **Moving bandwidth is a dead heat between BlinkBlox `v1.11.0` (`1.00x`) and Satset (`1.01x`)**. Across three-run medians, Satset wins `Vectors` (889.58 vs 891.38), `Booleans` (14.64 vs 14.94), and `Strings` (121.39 vs 121.98), while BlinkBlox wins `Mixed` (41.81 vs 42.26), `Entities` (68.96 vs 69.10), and `SingleValue` (2.81 vs 2.93). On **Static**, Satset ranks first overall on the published Run 3 (`1.03x` vs `1.06x` for BlinkBlox and `1.50x` for Warp; Warp spans `1.18x` to `1.50x`, median `1.45x`, across the three runs). In the **6-library headless CPU harness** (Apple M3, Luau `0.751 --codegen -O2`), Satset runs at **6.95 ms** total p50 against **15.62 ms** for BlinkBlox (**2.25x faster**), and posts lower Studio GC than BlinkBlox on 4 to 5 of 6 workloads in every run (Moving `5/6`, `4/6`, `4/6`; Static `5/6`, `5/6`, `5/6`).
 
 All 13 networking libraries now report measured buffer sizes (`byteSource = "measured-buffer"`). Only the raw Roblox baseline uses a schema estimate (`~`).
 
@@ -398,31 +398,31 @@ All other libraries lift limits through public schema options or runtime configu
 
 Six of the 14 Studio libraries run in headless Luau without Roblox runtime APIs (`Satset`, `BlinkBlox`, `NetRay-Compile`, `Ion v0.2`, `Blink`, and `Courier`). `benchmarks/cpu/benchmark.py` runs 5 interleaved passes of 30 frames by 200 events under Luau `0.751 --codegen -O2` and verifies 36/36 decode round-trip checks on both Moving and Static variants before timing.
 
-Timings split `fire`, `flush`, and `decode` p50 in milliseconds so the CPU cost of delta compression is visible directly inside `flush` and `decode`. On Moving `Strings`, for example, Satset spends `0.48 ms` in `flush` and `1.52 ms` in `decode` (`2.543 ms` total), and BlinkBlox (`ReliableDelta = "Auto"`) spends `0.60 ms` in `flush` and `2.35 ms` in `decode` (`3.543 ms` total). NetRay-C (`Compression: Repeat`) finds few cross-frame repeats on Moving `Strings` and spends `0.06 ms` in `flush` and `1.20 ms` in `decode` (`1.790 ms` total, `2,217.02` raw B/ev), whereas on Static `Strings` it compresses to `11.84` raw B/ev (`0.42 ms` in `flush`). Cross-frame delta compression trades extra CPU on Moving `Strings` for roughly 11x smaller `zstd -1` wire bytes (`10.0 B/ev` vs `114.2 B/ev`).
+Timings split `fire`, `flush`, and `decode` p50 in milliseconds so the CPU cost of delta compression is visible directly inside `flush` and `decode`. On Moving `Strings`, for example, Satset spends `0.39 ms` in `flush` and `1.50 ms` in `decode` (`2.465 ms` total), and BlinkBlox (`ReliableDelta = "Auto"`) spends `0.60 ms` in `flush` and `2.35 ms` in `decode` (`3.541 ms` total). NetRay-C (`Compression: Repeat`) finds few cross-frame repeats on Moving `Strings` and spends `0.07 ms` in `flush` and `1.21 ms` in `decode` (`1.825 ms` total, `2,217.02` raw B/ev), whereas on Static `Strings` it compresses to `11.84` raw B/ev (`0.41 ms` in `flush`). Cross-frame delta compression trades extra CPU on Moving `Strings` for roughly 11x smaller `zstd -1` wire bytes (`10.0 B/ev` vs `114.2 B/ev`).
 
 ### Moving Headless CPU (Apple M3, Luau 0.751 `--codegen -O2`)
 
 | Workload | Satset tot (f/fl/d) | BlinkBlox tot (f/fl/d) | NetRay-C tot (f/fl/d) | Ion v0.2 tot (f/fl/d) | Blink tot (f/fl/d) | Courier tot (f/fl/d) | Satset Z1 / Z3 B/ev | Best Peer Z1 / Z3 B/ev |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Vectors | 0.687 (0.25/0.08/0.35) | 8.391 (6.96/0.16/1.26) | 3.459 (1.85/0.04/1.56) | 2.235 (1.05/0.01/1.17) | 7.864 (6.74/0.02/1.11) | 3.327 (1.55/0.00/1.78) | 71.90 / 68.61 | 72.08 / 68.88 |
-| Booleans | 1.152 (0.32/0.03/0.81) | 1.102 (0.26/0.03/0.82) | 1.424 (0.39/0.02/1.02) | 1.128 (0.35/0.01/0.78) | 2.254 (0.82/0.03/1.30) | 1.822 (0.27/0.00/1.56) | 1.10 / 1.05 | 1.11 / 1.06 |
-| Mixed | 0.161 (0.08/0.01/0.07) | 0.271 (0.18/0.01/0.08) | 0.162 (0.04/0.02/0.10) | 0.148 (0.06/0.00/0.09) | 0.264 (0.17/0.00/0.10) | 0.168 (0.06/0.00/0.11) | 3.46 / 3.21 | 3.49 / 3.20 |
-| Entities | 2.507 (0.48/0.09/1.96) | 2.365 (0.37/0.16/1.85) | 2.769 (0.36/0.05/2.36) | 2.897 (0.61/0.01/2.28) | 4.353 (0.45/0.03/3.88) | 2.596 (0.37/0.01/2.24) | 5.83 / 5.29 | 5.87 / 5.59 |
+| Vectors | 0.671 (0.25/0.07/0.34) | 8.271 (6.85/0.16/1.27) | 3.474 (1.86/0.04/1.56) | 2.241 (1.05/0.01/1.18) | 7.892 (6.74/0.02/1.10) | 3.270 (1.53/0.00/1.73) | 71.90 / 68.61 | 72.08 / 68.88 |
+| Booleans | 1.151 (0.32/0.03/0.81) | 1.108 (0.26/0.03/0.82) | 1.427 (0.39/0.02/1.02) | 1.128 (0.34/0.01/0.78) | 2.312 (0.82/0.03/1.30) | 1.816 (0.26/0.00/1.55) | 1.10 / 1.05 | 1.11 / 1.06 |
+| Mixed | 0.156 (0.08/0.01/0.07) | 0.273 (0.18/0.01/0.08) | 0.161 (0.04/0.02/0.10) | 0.148 (0.06/0.00/0.09) | 0.265 (0.17/0.00/0.10) | 0.169 (0.06/0.00/0.11) | 3.46 / 3.21 | 3.49 / 3.20 |
+| Entities | 2.469 (0.47/0.08/1.94) | 2.387 (0.37/0.16/1.88) | 2.751 (0.36/0.05/2.36) | 2.906 (0.62/0.01/2.29) | 4.323 (0.43/0.03/3.85) | 2.545 (0.35/0.00/2.20) | 5.83 / 5.29 | 5.87 / 5.59 |
 | SingleValue | 0.037 (0.01/0.00/0.02) | 0.038 (0.01/0.00/0.03) | 0.041 (0.00/0.02/0.02) | 0.018 (0.01/0.00/0.01) | 0.030 (0.01/0.00/0.02) | 0.048 (0.01/0.00/0.04) | 0.15 / 0.15 | 0.14 / 0.14 |
-| Strings | 2.543 (0.57/0.48/1.52) | 3.543 (0.58/0.60/2.35) | 1.790 (0.53/0.06/1.20) | 1.794 (0.59/0.01/1.16) | 2.158 (0.79/0.02/1.34) | 2.038 (0.47/0.01/1.56) | 10.02 / 8.90 | 10.07 / 8.97 |
-| **Total** | **7.09 ms** | 15.71 ms | 9.64 ms | 8.22 ms | 16.92 ms | 10.00 ms | - | - |
+| Strings | 2.465 (0.57/0.39/1.50) | 3.541 (0.58/0.60/2.35) | 1.825 (0.54/0.07/1.21) | 1.766 (0.59/0.01/1.16) | 2.201 (0.81/0.03/1.38) | 2.069 (0.47/0.01/1.58) | 10.02 / 8.90 | 10.07 / 8.97 |
+| **Total** | **6.95 ms** | 15.62 ms | 9.68 ms | 8.21 ms | 17.02 ms | 9.92 ms | - | - |
 
 ### Static Headless CPU (Apple M3, Luau 0.751 `--codegen -O2`)
 
 | Workload | Satset tot (f/fl/d) | BlinkBlox tot (f/fl/d) | NetRay-C tot (f/fl/d) | Ion v0.2 tot (f/fl/d) | Blink tot (f/fl/d) | Courier tot (f/fl/d) | Satset Z1 / Z3 B/ev | Best Peer Z1 / Z3 B/ev |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Vectors | 0.602 (0.26/0.06/0.27) | 8.142 (6.77/0.16/1.20) | 3.320 (1.68/0.12/1.52) | 2.003 (0.85/0.00/1.15) | 7.654 (6.58/0.01/1.06) | 3.251 (1.53/0.00/1.71) | 0.12 / 0.12 | 0.13 / 0.13 |
-| Booleans | 0.656 (0.29/0.02/0.35) | 0.658 (0.25/0.03/0.37) | 0.980 (0.36/0.03/0.59) | 0.721 (0.33/0.00/0.39) | 1.846 (0.71/0.02/1.12) | 1.385 (0.24/0.00/1.14) | 0.12 / 0.12 | 0.12 / 0.12 |
-| Mixed | 0.150 (0.08/0.01/0.06) | 0.266 (0.18/0.01/0.08) | 0.145 (0.03/0.01/0.10) | 0.151 (0.06/0.00/0.09) | 0.261 (0.17/0.00/0.09) | 0.169 (0.05/0.00/0.11) | 0.12 / 0.12 | 0.12 / 0.12 |
-| Entities | 1.323 (0.35/0.04/0.92) | 1.212 (0.22/0.16/0.83) | 1.740 (0.20/0.12/1.42) | 2.172 (0.53/0.00/1.63) | 3.231 (0.25/0.01/2.97) | 1.789 (0.20/0.00/1.57) | 0.12 / 0.12 | 0.13 / 0.13 |
-| SingleValue | 0.037 (0.01/0.00/0.02) | 0.039 (0.01/0.00/0.03) | 0.033 (0.00/0.01/0.02) | 0.018 (0.01/0.00/0.01) | 0.029 (0.01/0.00/0.02) | 0.049 (0.01/0.00/0.04) | 0.12 / 0.12 | 0.11 / 0.11 |
-| Strings | 1.660 (0.55/0.24/0.86) | 2.575 (0.64/0.43/1.54) | 1.729 (0.50/0.42/0.81) | 1.461 (0.64/0.00/0.82) | 1.850 (0.84/0.03/0.99) | 1.652 (0.43/0.01/1.21) | 0.18 / 0.18 | 0.17 / 0.17 |
-| **Total** | **4.43 ms** | 12.89 ms | 7.95 ms | 6.53 ms | 14.87 ms | 8.29 ms | - | - |
+| Vectors | 0.581 (0.25/0.07/0.25) | 8.139 (6.78/0.16/1.18) | 3.342 (1.69/0.12/1.52) | 2.004 (0.86/0.00/1.14) | 7.769 (6.67/0.02/1.06) | 3.244 (1.52/0.00/1.71) | 0.12 / 0.12 | 0.13 / 0.13 |
+| Booleans | 0.641 (0.29/0.02/0.33) | 0.670 (0.26/0.03/0.39) | 0.978 (0.36/0.03/0.59) | 0.719 (0.33/0.00/0.39) | 1.835 (0.70/0.02/1.12) | 1.363 (0.25/0.00/1.11) | 0.12 / 0.12 | 0.12 / 0.12 |
+| Mixed | 0.153 (0.08/0.01/0.06) | 0.268 (0.18/0.01/0.08) | 0.144 (0.03/0.01/0.10) | 0.150 (0.06/0.00/0.09) | 0.255 (0.17/0.00/0.09) | 0.169 (0.05/0.00/0.11) | 0.12 / 0.12 | 0.12 / 0.12 |
+| Entities | 1.319 (0.34/0.07/0.91) | 1.210 (0.22/0.16/0.83) | 1.734 (0.20/0.12/1.41) | 2.075 (0.53/0.01/1.54) | 3.196 (0.25/0.00/2.94) | 1.763 (0.20/0.00/1.56) | 0.12 / 0.12 | 0.13 / 0.13 |
+| SingleValue | 0.037 (0.01/0.00/0.02) | 0.042 (0.01/0.00/0.03) | 0.033 (0.00/0.01/0.02) | 0.018 (0.01/0.00/0.01) | 0.029 (0.01/0.00/0.02) | 0.048 (0.01/0.00/0.04) | 0.12 / 0.12 | 0.11 / 0.11 |
+| Strings | 1.683 (0.56/0.25/0.87) | 2.896 (0.64/0.43/1.86) | 1.743 (0.52/0.41/0.81) | 1.452 (0.63/0.00/0.82) | 1.845 (0.83/0.03/0.99) | 1.641 (0.43/0.01/1.20) | 0.18 / 0.18 | 0.17 / 0.17 |
+| **Total** | **4.41 ms** | 13.22 ms | 7.97 ms | 6.42 ms | 14.93 ms | 8.23 ms | - | - |
 
 The CI workflow `.github/workflows/benchmarks.yml` refreshes the `assets` branch on pushes to `main` touching library, schema, or benchmark sources.
 
