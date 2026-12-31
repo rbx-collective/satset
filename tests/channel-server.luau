@@ -158,4 +158,115 @@ assert(buffer.readu8(speedFrame.payload, 9) == 25, "speed keyframe state mismatc
 
 assert(network:getStats().broadcastSends == 3, "the mock transport missed the sends")
 
+local function sendsFor(startIdx: number, channelId: number): { { reliable: any, payload: buffer } }
+	local out = {}
+	for i = startIdx, #sends do
+		if buffer.readu8(sends[i].payload, 0) == channelId then
+			table.insert(out, sends[i])
+		end
+	end
+	return out
+end
+
+-- synced reliable destroy emits 9-byte tombstone (mask == 0)
+local start = #sends + 1
+healthEntity:destroy()
+healthEntity:destroy() -- second destroy is a no-op
+healthEntity:set("hp", 11) -- set on dead handle does nothing
+runFlushStep()
+local relDestroys = sendsFor(start, 1)
+assert(#relDestroys == 1, `expected 1 send for Health after reliable destroy, got {#relDestroys}`)
+local relDestroy = relDestroys[1]
+assert(relDestroy.reliable == true, "reliable destroy took the wrong route")
+assert(buffer.len(relDestroy.payload) == 9, "destroy tombstone length must be 9 bytes")
+assert(buffer.readu32(relDestroy.payload, 1) == 7, "destroy entity id mismatch")
+assert(buffer.readu32(relDestroy.payload, 5) == 0, "destroy mask must be 0")
+
+-- clean frame after destroy emits nothing for Health
+start = #sends + 1
+runFlushStep()
+assert(#sendsFor(start, 1) == 0, "clean frame after destroy emitted bytes")
+
+-- unreliable channel destroy still takes the reliable lane
+local UnrelCh: any = Channel.defineChannel({
+	name = "ServerUnrelDestroy",
+	schema = {
+		val = Types.u8,
+	},
+	unreliable = true,
+	resyncInterval = math.huge,
+})
+start = #sends + 1
+local unrelEntity = UnrelCh:create(200, { val = 55 })
+runFlushStep()
+local unrelKeyframes = sendsFor(start, 3)
+assert(#unrelKeyframes == 1 and unrelKeyframes[1].reliable == false, "unreliable keyframe did not use unreliable lane")
+start = #sends + 1
+unrelEntity:destroy()
+runFlushStep()
+local unrelDestroys = sendsFor(start, 3)
+assert(#unrelDestroys == 1, `expected 1 send after unreliable destroy, got {#unrelDestroys}`)
+assert(unrelDestroys[1].reliable == true, "unreliable channel destroy tombstone did not force reliable lane")
+assert(buffer.len(unrelDestroys[1].payload) == 9, "unreliable destroy tombstone length must be 9 bytes")
+assert(buffer.readu32(unrelDestroys[1].payload, 1) == 200, "unreliable destroy entity id mismatch")
+assert(buffer.readu32(unrelDestroys[1].payload, 5) == 0, "unreliable destroy mask must be 0")
+
+-- create then destroy before first flush sends nothing
+start = #sends + 1
+local unsynced = Health:create(301, { hp = 12 })
+unsynced:destroy()
+runFlushStep()
+assert(#sendsFor(start, 1) == 0, "unsynced create+destroy emitted bytes")
+
+-- same-frame destroy + recreate drops tombstone and sends fresh keyframe
+start = #sends + 1
+local reused = Health:create(302, { hp = 10 })
+runFlushStep()
+local r1 = sendsFor(start, 1)
+assert(#r1 == 1 and buffer.readu32(r1[1].payload, 5) == 0xFFFFFFFF, "expected initial keyframe for 302")
+start = #sends + 1
+reused:destroy()
+local reused2 = Health:create(302, { hp = 42 })
+runFlushStep()
+local r2 = sendsFor(start, 1)
+assert(#r2 == 1, "recreate in same frame did not emit keyframe")
+assert(buffer.readu32(r2[1].payload, 1) == 302, "recreate entity id mismatch")
+assert(buffer.readu32(r2[1].payload, 5) == 0xFFFFFFFF, "recreate did not emit full keyframe")
+assert(buffer.readu8(r2[1].payload, 9) == 42, "recreate payload mismatch")
+
+-- destroy -> recreate -> destroy before flush still flushes tombstone
+start = #sends + 1
+reused2:destroy()
+local reused3 = Health:create(302, { hp = 77 })
+reused3:destroy()
+runFlushStep()
+local r3 = sendsFor(start, 1)
+assert(#r3 == 1, "destroy-recreate-destroy before flush dropped tombstone")
+assert(buffer.readu32(r3[1].payload, 1) == 302, "tombstone entity id mismatch")
+assert(buffer.readu32(r3[1].payload, 5) == 0, "destroy-recreate-destroy did not emit tombstone")
+
+-- overwriting same id makes old handle dead; killing new handle still flushes tombstone
+start = #sends + 1
+local oldHandle = Health:create(303, { hp = 5 })
+runFlushStep()
+assert(#sendsFor(start, 1) == 1, "expected keyframe for 303")
+start = #sends + 1
+local newHandle = Health:create(303, { hp = 88 })
+oldHandle:destroy()
+runFlushStep()
+local r4 = sendsFor(start, 1)
+assert(#r4 == 1, "oldHandle destroy killed overwritten entity")
+assert(buffer.readu32(r4[1].payload, 1) == 303, "overwrite entity id mismatch")
+assert(buffer.readu32(r4[1].payload, 5) == 0xFFFFFFFF, "overwrite did not send keyframe")
+assert(buffer.readu8(r4[1].payload, 9) == 88, "overwrite payload mismatch")
+start = #sends + 1
+newHandle:destroy()
+runFlushStep()
+local r5 = sendsFor(start, 1)
+assert(#r5 == 1, "newHandle destroy did not emit tombstone")
+assert(
+	buffer.readu32(r5[1].payload, 1) == 303 and buffer.readu32(r5[1].payload, 5) == 0,
+	"newHandle tombstone mismatch"
+)
+
 print("channel server mount tests passed")
