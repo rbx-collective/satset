@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the Satset Studio benchmark chart to docs/assets/benchmarks-studio.png."""
+"""Render the Satset Packet Studio benchmark chart from JSON."""
 
 import argparse
 import json
@@ -18,7 +18,7 @@ from PIL import Image
 
 REPO = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO / "benchmarks"
-DEFAULT_OUT = REPO / "docs/assets/benchmarks-studio.png"
+DEFAULT_OUT = Path("/tmp/satset-studio-bench/benchmarks-studio.png")
 
 WORKLOADS = ["Entities", "Vectors", "Mixed", "Booleans", "SingleValue", "Strings"]
 
@@ -141,8 +141,8 @@ def pick_font(candidates):
     return candidates[-1]
 
 
-SANS = pick_font(["Helvetica Neue", "Arial", "DejaVu Sans"])
-MONO = pick_font(["Menlo", "Monaco", "DejaVu Sans Mono"])
+SANS = pick_font(["Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans"])
+MONO = pick_font(["Menlo", "Monaco", "Liberation Mono", "DejaVu Sans Mono"])
 
 
 def load_json(path: Path):
@@ -716,12 +716,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--spreads", type=Path, default=BENCH_DIR / "studio-spreads.json", help="Path to studio-spreads.json")
-    ap.add_argument("--version", type=str, default="v0.8.0-rc.1")
+    ap.add_argument("--version", type=str, default=None)
     args = ap.parse_args()
 
     moving = load_json(BENCH_DIR / "moving-benchmark.json")
     static = load_json(BENCH_DIR / "static-benchmark.json")
     moving_ranges, static_ranges, meta = load_spreads(args.spreads)
+    raw_version = args.version or meta.get("satset_version") or "0.8.0-rc.1"
+    version_label = raw_version if raw_version.startswith("v") else f"v{raw_version}"
     m_stats = compute_suite_stats(moving)
     s_stats = compute_suite_stats(static)
 
@@ -736,7 +738,7 @@ def main():
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
-    draw_header(ax, renderer, args.version)
+    draw_header(ax, renderer, version_label)
     draw_section1_all14(ax, m_stats, s_stats)
 
     ax.plot([0.42, 15.18], [6.56, 6.56], color=DIVIDER, lw=0.95)
@@ -751,7 +753,7 @@ def main():
 
     ax.plot([0.42, 15.18], [14.22, 14.22], color=DIVIDER, lw=0.9)
     ax.text(0.42, 14.42, "Data from benchmarks/moving-benchmark.json, static-benchmark.json, and studio-spreads.json  ·  13/13 measured-buffer wire counters", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
-    ax.text(15.18, 14.42, f"Satset {args.version}", fontfamily=MONO, fontsize=8.4, fontweight="bold", color=TEXT_PRI, va="center", ha="right")
+    ax.text(15.18, 14.42, f"Satset {version_label}", fontfamily=MONO, fontsize=8.4, fontweight="bold", color=TEXT_PRI, va="center", ha="right")
     ax.text(0.42, 14.66, "Limits lifted, vector precision matched (f16 / qvec3 where supported), satsetDebugGc=false. Opt-in delta enabled: Satset, BlinkBlox ReliableDelta=Auto, NetRay Repeat, VirtualNet transpose.", fontfamily=SANS, fontsize=8.0, color=TEXT_MUTED, va="center", ha="left")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

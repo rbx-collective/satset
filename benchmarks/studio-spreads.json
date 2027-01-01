@@ -1,5 +1,6 @@
 {
   "meta": {
+    "satset_version": "0.8.0-rc.1",
     "runs": 3,
     "frames": 600,
     "eventsPerFrame": 200,

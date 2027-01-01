@@ -67,8 +67,8 @@ def pick_font(candidates):
     return candidates[-1]
 
 
-SANS = pick_font(["Helvetica Neue", "Arial", "DejaVu Sans"])
-MONO = pick_font(["Menlo", "Monaco", "DejaVu Sans Mono"])
+SANS = pick_font(["Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans"])
+MONO = pick_font(["Menlo", "Monaco", "Liberation Mono", "DejaVu Sans Mono"])
 
 
 def data_bbox(artist, ax, renderer):
