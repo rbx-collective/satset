@@ -91,17 +91,21 @@ function Transport.open(self: Self)
     folder.Parent = rooted(storage)
 end
 
-local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0 }
+local __satsetDebugStats = { clientSendCalls = 0, clientRawBytes = 0, serverSendCalls = 0, serverRawBytes = 0 }
 
 function Transport.resetDebugStats()
     __satsetDebugStats.clientSendCalls = 0
     __satsetDebugStats.clientRawBytes = 0
+    __satsetDebugStats.serverSendCalls = 0
+    __satsetDebugStats.serverRawBytes = 0
 end
 
 function Transport.getDebugStats(): { [string]: number }
     return {
         clientSendCalls = __satsetDebugStats.clientSendCalls,
         clientRawBytes = __satsetDebugStats.clientRawBytes,
+        serverSendCalls = __satsetDebugStats.serverSendCalls,
+        serverRawBytes = __satsetDebugStats.serverRawBytes,
     }
 end
 
@@ -113,6 +117,8 @@ function Transport.fire(self: Self, at: Channel, to: Player?, bytes: buffer, ref
         __satsetDebugStats.clientRawBytes += buffer.len(bytes)
         return remote:FireServer(bytes, refs)
     end
+    __satsetDebugStats.serverSendCalls += 1
+    __satsetDebugStats.serverRawBytes += buffer.len(bytes)
     if to ~= nil then return remote:FireClient(to, bytes, refs) end
     remote:FireAllClients(bytes, refs)
 end
