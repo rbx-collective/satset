@@ -30,7 +30,7 @@ Studio and headless CPU benchmarks run separately so CI can refresh CPU numbers 
 
 14 libraries run across 600 frames and 200 events per frame (120,000 events per row) in 3 clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox (`v1.11.0 2d6e77e`, `1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox `v1.11.0 2d6e77e` and `1.50x` for Warp `v1.1.0-pre8 fb28e9a` on the published run).
 
-![Satset Packet Benchmark (Studio)](docs/assets/benchmarks-studio.png)
+![Satset Packet Benchmark (Studio)](https://raw.githubusercontent.com/rbx-collective/satset/assets/benchmarks-studio.png)
 
 Full tables live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Studio captures are in [moving-benchmark.json](benchmarks/moving-benchmark.json), [static-benchmark.json](benchmarks/static-benchmark.json), and [studio-spreads.json](benchmarks/studio-spreads.json).
 
@@ -46,7 +46,7 @@ Raw CI output is in [cpu-benchmark.json](https://raw.githubusercontent.com/rbx-c
 
 9 tools run server-to-client state sync across 3 600-frame workloads (`Entities100`, `Entities300`, `Entities300Sparse`) in 3 clean-VM Studio passes (`bad = 0` and `finalBad = 0` on all 81 cells). `Satset Reliable` (`resyncInterval = 5`) leads all 3 Studio workloads at `17.10`, `30.85`, and `9.48` Kbps p50 with `8.2` to `12.5` B/update server GC+, ahead of `Lync (v4.0.3 4cd65a8)` (`38.01`, `101.66`, `13.41` Kbps), `Satset Unreliable` (`38.90`, `119.85`, `15.32` Kbps), `VirtualNet (v0.1.2 4e7d72b)` (`49.47`, `136.20`, `18.52` Kbps), and `Replecs (v0.4.0-rc.5 8ff0a47) + Jecs (v1.0.15 c1c8e69)` (`58.21`, `167.03`, `24.10` Kbps).
 
-![Satset Channel Benchmark (Studio)](docs/assets/benchmarks-channel-studio.png)
+![Satset Channel Benchmark (Studio)](https://raw.githubusercontent.com/rbx-collective/satset/assets/benchmarks-channel-studio.png)
 
 6 of those tools also run headless in [benchmarks/channel/benchmark.py](benchmarks/channel/benchmark.py) under Luau `0.751 --codegen -O2` (`0.259 ms` total p50 for `Satset Reliable` vs `0.551 ms` for `Lync (v4.0.3 4cd65a8)` and `1.170 ms` for `Replecs (v0.4.0-rc.5 8ff0a47) + Jecs (v1.0.15 c1c8e69)`).
 
