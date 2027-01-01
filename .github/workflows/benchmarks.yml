@@ -19,6 +19,11 @@ on:
       - benchmarks/cpu/**
       - benchmarks/channel/benchmark.py
       - benchmarks/channel/render.py
+      - benchmarks/channel/channel-studio-benchmark.json
+      - benchmarks/moving-benchmark.json
+      - benchmarks/static-benchmark.json
+      - benchmarks/studio-spreads.json
+      - benchmarks/studio-render.py
       - .github/workflows/benchmarks.yml
   workflow_dispatch:
     inputs:
@@ -48,7 +53,7 @@ defaults:
 
 jobs:
   benchmark:
-    name: Run CPU Benchmarks & Publish Chart
+    name: Run Benchmarks & Publish Assets
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -75,6 +80,9 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+
+      - name: Install chart fonts
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-liberation
 
       - name: Install Python dependencies
         run: python3 -m pip install --disable-pip-version-check --quiet matplotlib numpy pillow zstandard
@@ -104,11 +112,18 @@ jobs:
           python3 benchmarks/channel/benchmark.py --passes "$PASSES" --frames 60 --flag "$FLAG" --out-dir /tmp/satset-cpu-bench
           python3 benchmarks/channel/render.py --mode cpu --input /tmp/satset-cpu-bench/channel-cpu-benchmark.json --out /tmp/satset-cpu-bench/channel-cpu-benchmarks.png
 
-      - name: Upload CPU benchmark artifacts
+      - name: Render Studio benchmark charts from JSON
+        run: |
+          python3 benchmarks/studio-render.py --out /tmp/satset-cpu-bench/benchmarks-studio.png
+          python3 benchmarks/channel/render.py --mode studio --input benchmarks/channel/channel-studio-benchmark.json --out /tmp/satset-cpu-bench/benchmarks-channel-studio.png
+
+      - name: Upload benchmark artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cpu-benchmark-results
+          name: benchmark-results
           path: |
+            /tmp/satset-cpu-bench/benchmarks-studio.png
+            /tmp/satset-cpu-bench/benchmarks-channel-studio.png
             /tmp/satset-cpu-bench/cpu-benchmarks.png
             /tmp/satset-cpu-bench/cpu-benchmark.json
             /tmp/satset-cpu-bench/channel-cpu-benchmarks.png
@@ -116,7 +131,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Publish CPU chart and JSON to assets branch
+      - name: Publish benchmark charts and JSON to assets branch
         if: github.ref == 'refs/heads/main'
         run: |
           set -euo pipefail
@@ -124,6 +139,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           files=(
+            benchmarks-studio.png
+            benchmarks-channel-studio.png
             cpu-benchmarks.png
             cpu-benchmark.json
             channel-cpu-benchmarks.png
@@ -139,7 +156,7 @@ jobs:
               fi
             done
             if [ "$changed" -eq 0 ]; then
-              echo "All CPU assets unchanged on assets branch; nothing to publish."
+              echo "All benchmark assets unchanged on assets branch; nothing to publish."
               exit 0
             fi
           fi
@@ -152,6 +169,6 @@ jobs:
           done
           tree=$(printf '%s' "$tree_entries" | git mktree)
 
-          commit=$(git commit-tree "$tree" -m "Update headless CPU benchmark chart and JSON data")
+          commit=$(git commit-tree "$tree" -m "Update benchmark charts and JSON data")
           git push --force origin "$commit:refs/heads/assets"
-          echo "Published CPU chart and JSON data to assets ($commit)."
+          echo "Published benchmark charts and JSON data to assets ($commit)."

@@ -4,7 +4,7 @@
 
 The Studio benchmark sends 200 events per frame for 600 frames. A complete row sends and receives 120,000 events. Both Moving and Static ran 3 independent clean-VM passes on AC power with `satsetDebugGc = false`. Reported bandwidth keeps Roblox's `Stats.DataSendKbps` unit as Kbps.
 
-![Satset Packet Benchmark (Studio)](../docs/assets/benchmarks-studio.png)
+![Satset Packet Benchmark (Studio)](https://raw.githubusercontent.com/rbx-collective/satset/assets/benchmarks-studio.png)
 
 The 2 Studio suites answer different questions.
 
@@ -424,7 +424,7 @@ Timings split `fire`, `flush`, and `decode` p50 in milliseconds so the CPU cost 
 | Strings | 1.683 (0.56/0.25/0.87) | 2.896 (0.64/0.43/1.86) | 1.743 (0.52/0.41/0.81) | 1.452 (0.63/0.00/0.82) | 1.845 (0.83/0.03/0.99) | 1.641 (0.43/0.01/1.20) | 0.18 / 0.18 | 0.17 / 0.17 |
 | **Total** | **4.41 ms** | 13.22 ms | 7.97 ms | 6.42 ms | 14.93 ms | 8.23 ms | - | - |
 
-The CI workflow `.github/workflows/benchmarks.yml` refreshes the `assets` branch on pushes to `main` touching library, schema, or benchmark sources.
+The CI workflow `.github/workflows/benchmarks.yml` re-runs the headless CPU suites and renders Studio PNG charts from committed JSON data onto the `assets` branch on pushes to `main` touching library, schema, or benchmark sources.
 
 ![Satset Packet Benchmark (Headless)](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmarks.png)
 
@@ -432,7 +432,7 @@ The CI workflow `.github/workflows/benchmarks.yml` refreshes the `assets` branch
 
 The Channel suite tests server-to-client state replication across 9 tools (`Satset Reliable`, `Satset Unreliable`, `Lync (v4.0.3 4cd65a8)`, `VirtualNet (v0.1.2 4e7d72b)`, `Replecs (v0.4.0-rc.5 8ff0a47) + Jecs (v1.0.15 c1c8e69)`, `Replica (main 9cae236)`, `Charm-Sync (v0.4.1 af4eb52)`, `Roblox Attributes`, and a hand-written dense array `Raw RemoteEvent`). Each cell runs 600 frames after 10 warmup frames across 3 clean-VM Studio captures on AC power with full update validation (`bad = 0`, `finalBad = 0` on all 81 cells).
 
-![Satset Channel Benchmark (Studio)](../docs/assets/benchmarks-channel-studio.png)
+![Satset Channel Benchmark (Studio)](https://raw.githubusercontent.com/rbx-collective/satset/assets/benchmarks-channel-studio.png)
 
 3 deterministic workloads cover dense and sparse replication (`benchmarks/src/shared/channel/ChannelWorkloads.luau`):
 
