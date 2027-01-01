@@ -1041,6 +1041,14 @@ def run_benchmarks(assembled: Path, luau_bin: str, luau_flags: list[str], passes
             "satset_version": detect_satset_version(),
             "git_sha": detect_git_sha(),
             "ion_rev": "b4c7cbd",
+            "pins": {
+                "satset": detect_satset_version(),
+                "blinkblox": "v1.11.0 2d6e77e",
+                "netray_compile": "v0.2.1 667f068",
+                "ion": "v0.2 b4c7cbd",
+                "blink": "v0.18.9 86b04ef",
+                "courier": "v0.3.2 9d266f0",
+            },
             "schema_mode": {
                 "satset": "runtime",
                 "blinkblox": "aot-compiled (ReliableDelta=Auto)",
@@ -1049,7 +1057,7 @@ def run_benchmarks(assembled: Path, luau_bin: str, luau_flags: list[str], passes
                 "blink": "aot-compiled",
                 "courier": "aot-compiled (quantized vec3 0.25)",
             },
-            "note": "Six of 14 Studio libraries run in headless Luau without Roblox runtime APIs. Timings split fire, flush, and decode with zstd -1 and zstd -3 wire sizes (est_kbps and est_kbs_zstd3 use compressed bytes/frame * 60 / 1024 to match Roblox Stats.DataSendKbps KB/s).",
+            "note": "6 of 14 Studio libraries run in headless Luau without Roblox runtime APIs. Timings split fire, flush, and decode with zstd -1 and zstd -3 wire sizes (est_kbps and est_kbs_zstd3 use compressed bytes/frame * 60 / 1024 to match Roblox Stats.DataSendKbps KB/s).",
         },
         "results": results,
     }

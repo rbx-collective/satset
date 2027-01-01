@@ -55,18 +55,18 @@ GC_COMPARE_TOOLS = ["satset", "blinkblox", "virtualnet", "ion", "warp"]
 
 DISPLAY_NAME = {
     "satset": "Satset",
-    "warp": "Warp",
-    "quicknet": "QuickNet",
-    "netray_compile": "NetRay-Compile",
-    "lync": "Lync",
-    "ion": "Ion",
-    "courier": "Courier",
-    "zap": "Zap",
-    "blink": "Blink",
-    "jolt": "Jolt",
-    "virtualnet": "VirtualNet",
-    "blinkblox": "BlinkBlox",
-    "relay": "Relay",
+    "warp": "Warp (v1.1.0-pre8 fb28e9a)",
+    "quicknet": "QuickNet (v0.4.0-beta a1c8dda)",
+    "netray_compile": "NetRay-Compile (v0.2.1 667f068)",
+    "lync": "Lync (v4.0.3 4cd65a8)",
+    "ion": "Ion (v0.2 b4c7cbd)",
+    "courier": "Courier (v0.3.2 9d266f0)",
+    "zap": "Zap (v0.6.29 8cd17ab)",
+    "blink": "Blink (v0.18.9 86b04ef)",
+    "jolt": "Jolt (v4.4.1 278b295)",
+    "virtualnet": "VirtualNet (v0.1.2 4e7d72b)",
+    "blinkblox": "BlinkBlox (v1.11.0 2d6e77e)",
+    "relay": "Relay (v0.3.1 916a66c)",
     "roblox": "Roblox baseline",
 }
 
@@ -384,7 +384,7 @@ def draw_relay_hatched_bar(ax, x, y, w, h, zorder=3, clipped=False):
 
 
 def draw_header(ax, renderer, version_label: str):
-    title_obj = ax.text(0.42, 0.44, "Satset Studio Benchmarks", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
+    title_obj = ax.text(0.42, 0.44, "Satset Packet Benchmark (Studio)", fontfamily=SANS, fontsize=25.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
     ver_x = title_bbox.x1 + 0.18
     ver_obj = ax.text(ver_x + 0.09, 0.44, version_label, fontfamily=MONO, fontsize=9.6, fontweight="bold", color="#FFFFFF", va="center", ha="left", zorder=4)
@@ -429,14 +429,14 @@ def draw_section1_all14(ax, m_stats, s_stats):
     ax.text(x0, 1.72, "ALL 14 LIBRARIES  ·  BANDWIDTH, GC, FRAME RATE & DURATION", fontfamily=SANS, fontsize=10.8, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     ax.text(x0, 1.96, "Sorted by Moving bandwidth (1.00× = lowest complete library). Lower bandwidth, lower GC, lower time, and higher FPS are better.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
 
-    name_r = 2.10
-    bw_x0, bw_w = 2.22, 3.18
-    bw_num_r = 6.32
-    stat_r = 7.36
-    gc_x0, gc_w = 7.58, 2.86
-    gc_num_r = 11.42
-    fps_r = 12.24
-    dur_r = 13.34
+    name_r = 3.25
+    bw_x0, bw_w = 3.37, 2.52
+    bw_num_r = 6.72
+    stat_r = 7.66
+    gc_x0, gc_w = 7.86, 2.48
+    gc_num_r = 11.28
+    fps_r = 12.12
+    dur_r = 13.24
     comp_r = 15.14
 
     yh = 2.24
@@ -488,7 +488,7 @@ def draw_section1_all14(ax, m_stats, s_stats):
 
         ax.text(
             name_r, ym, DISPLAY_NAME[t],
-            fontfamily=SANS, fontsize=9.2,
+            fontfamily=SANS, fontsize=8.3,
             fontweight="bold" if t == "satset" else "normal",
             color=TEXT_PRI if t == "satset" else (RELAY_TEXT if t == "relay" else (TEXT_MUTED if t == "roblox" else TEXT_BODY)),
             va="center", ha="right",
@@ -744,7 +744,7 @@ def main():
 
     ax.plot([0.42, 15.18], [11.28, 11.28], color=DIVIDER, lw=0.95)
     ax.text(0.42, 11.50, "STATIC FRAMING FLOOR (3-RUN RANGE & WARP FRAME GROUPING)", fontfamily=SANS, fontsize=10.8, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
-    ax.text(0.42, 11.73, "Nine complete libraries near Roblox's 2.3 to 2.6 Kbps framing floor. Bars show published median run; dashed brackets show 3-run range.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
+    ax.text(0.42, 11.73, "9 complete libraries near Roblox's 2.3 to 2.6 Kbps framing floor. Bars show published median run; dashed brackets show 3-run range.", fontfamily=SANS, fontsize=8.9, color=TEXT_MUTED, va="center", ha="left")
 
     draw_static_floor_panel(ax, renderer, 0.42, 7.12, 11.98, "Mixed", static, static_ranges, x_max=8.6, x_ticks=[0, 2, 4, 6, 8])
     draw_static_floor_panel(ax, renderer, 8.06, 7.12, 11.98, "SingleValue", static, static_ranges, x_max=6.0, x_ticks=[0, 1, 2, 3, 4, 5, 6])

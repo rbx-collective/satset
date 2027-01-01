@@ -14,7 +14,11 @@ on:
       - benchmarks/src/shared/modes/blinkblox_gen/**
       - benchmarks/src/shared/modes/netray_compile_gen/**
       - benchmarks/src/shared/modes/courier_gen/**
+      - benchmarks/src/shared/modes/lync/lib/**
+      - benchmarks/src/shared/channel/**
       - benchmarks/cpu/**
+      - benchmarks/channel/benchmark.py
+      - benchmarks/channel/render.py
       - .github/workflows/benchmarks.yml
   workflow_dispatch:
     inputs:
@@ -87,6 +91,19 @@ jobs:
           FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
         run: python3 benchmarks/cpu/benchmark.py --passes "$PASSES" --frames "$FRAMES" --flag "$FLAG" --out-dir /tmp/satset-cpu-bench
 
+      - name: Verify headless channel benchmark round-trip
+        env:
+          FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
+        run: python3 benchmarks/channel/benchmark.py --verify --flag "$FLAG"
+
+      - name: Run headless channel benchmark suite and render chart
+        env:
+          PASSES: ${{ github.event.inputs.passes || '5' }}
+          FLAG: ${{ github.event.inputs.flag || '--codegen -O2' }}
+        run: |
+          python3 benchmarks/channel/benchmark.py --passes "$PASSES" --frames 60 --flag "$FLAG" --out-dir /tmp/satset-cpu-bench
+          python3 benchmarks/channel/render.py --mode cpu --input /tmp/satset-cpu-bench/channel-cpu-benchmark.json --out /tmp/satset-cpu-bench/channel-cpu-benchmarks.png
+
       - name: Upload CPU benchmark artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -94,6 +111,8 @@ jobs:
           path: |
             /tmp/satset-cpu-bench/cpu-benchmarks.png
             /tmp/satset-cpu-bench/cpu-benchmark.json
+            /tmp/satset-cpu-bench/channel-cpu-benchmarks.png
+            /tmp/satset-cpu-bench/channel-cpu-benchmark.json
           if-no-files-found: error
           overwrite: true
 
@@ -107,6 +126,8 @@ jobs:
           files=(
             cpu-benchmarks.png
             cpu-benchmark.json
+            channel-cpu-benchmarks.png
+            channel-cpu-benchmark.json
           )
 
           if git fetch --depth=1 origin assets 2>/dev/null; then

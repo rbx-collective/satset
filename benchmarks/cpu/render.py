@@ -19,11 +19,11 @@ CPU_WORKLOADS = ["Entities", "Vectors", "Strings", "Booleans", "Mixed", "SingleV
 
 LABELS = {
     "satset": "Satset (runtime, delta)",
-    "blinkblox": "BlinkBlox (AOT, Auto)",
-    "netray_compile": "NetRay-C (AOT, Repeat)",
-    "ion": "Ion v0.2 (runtime)",
-    "blink": "Blink (AOT)",
-    "courier": "Courier (AOT, q-vec3)",
+    "blinkblox": "BlinkBlox (v1.11.0 2d6e77e, Auto)",
+    "netray_compile": "NetRay-C (v0.2.1 667f068, Repeat)",
+    "ion": "Ion (v0.2 b4c7cbd, runtime)",
+    "blink": "Blink (v0.18.9 86b04ef, AOT)",
+    "courier": "Courier (v0.3.2 9d266f0, q-vec3)",
 }
 
 SHORT_NAME = {
@@ -122,7 +122,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
     renderer = fig.canvas.get_renderer()
 
     variant = meta.get("payload_variant", "moving")
-    title = "Satset Headless CPU and Wire Benchmarks"
+    title = "Satset Packet Benchmark (Headless)"
     ver = f"v{meta['satset_version']}"
     title_obj = ax.text(0.40, 0.52, title, fontfamily=SANS, fontsize=22.5, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     title_bbox = data_bbox(title_obj, ax, renderer)
@@ -144,7 +144,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
     ax.text(0.40, 1.34, "OVERALL 6-WORKLOAD CPU TIME & ZSTD-1 WIRE", fontfamily=SANS, fontsize=10.1, fontweight="bold", color=TEXT_PRI, va="center", ha="left")
     ax.text(0.40, 1.59, "Runtime libraries compared with AOT-compiled peers (opt-in delta modes noted). Lower CPU and smaller wire are better.", fontfamily=SANS, fontsize=8.3, color=TEXT_MUTED, va="center", ha="left")
 
-    lx0, lbw = 2.66, 3.05
+    lx0, lbw = 3.20, 2.55
     cpu_max = math.ceil(max(totals.values()) * 1.18)
     ax.text(0.40, 1.90, "Total CPU p50 (ms, lower is less CPU)", fontfamily=SANS, fontsize=8.2, fontweight="bold", color=TEXT_MUTED, va="center", ha="left")
     y0, step, bh = 2.14, 0.34, 0.225
@@ -165,7 +165,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
         rel = totals[t] / min_tot
         ax.text(lx0 + w_in + 0.09, ym, f"{totals[t]:.2f} ms ({rel:.2f}×)", fontfamily=MONO, fontsize=8.0, fontweight="bold" if i == 0 else "normal", color=TEAL_TEXT if (i == 0 and t == "satset") else TEXT_BODY, va="center", ha="left")
 
-    rx0, rbw = 9.72, 3.45
+    rx0, rbw = 10.22, 3.00
     z_max = math.ceil(max(z_gm.values()) * 1.15)
     ax.text(7.42, 1.90, "Zstd-1 Wire Geomean (1.00× = smallest)", fontfamily=SANS, fontsize=8.2, fontweight="bold", color=TEXT_MUTED, va="center", ha="left")
     z_step = 2 if z_max <= 10 else (4 if z_max <= 24 else 6)
@@ -194,7 +194,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
         cxs.append(pos)
         pos += wc
 
-    hdrs = ["Workload", "Satset", "BlinkBlox", "NetRay-C", "Ion v0.2", "Blink", "Courier", "Satset Z1 / Z3", "Best Peer Z1 / Z3"]
+    hdrs = ["Workload", "Satset", "BlinkBlox", "NetRay-C", "Ion", "Blink", "Courier", "Satset Z1 / Z3", "Best Peer Z1 / Z3"]
     yh = 5.28
     for ci, htxt in enumerate(hdrs):
         ax.text(cxs[ci] + (0.04 if ci == 0 else col_ws[ci] * 0.5), yh, htxt, fontfamily=SANS, fontsize=8.0, fontweight="bold" if ci in (1, 7) else "normal", color=TEAL_TEXT if ci in (1, 7) else TEXT_MUTED, va="center", ha="left" if ci == 0 else "center")
@@ -269,7 +269,7 @@ def render_cpu_chart(json_path: Path, out_path: Path) -> None:
                 ax.text(bx0 + w_in + 0.07, ym, detail, fontfamily=MONO, fontsize=6.4, color=TEAL_TEXT if t == "satset" else TEXT_MUTED, va="center", ha="left")
 
     ax.plot([0.40, 14.00], [11.68, 11.68], color=DIVIDER, lw=0.9)
-    ax.text(0.40, 11.94, "Published by .github/workflows/benchmarks.yml  ·  Six of 14 Studio libraries run without Roblox runtime APIs  ·  Ion v0.2 (b4c7cbd) unmodified", fontfamily=SANS, fontsize=7.8, color=TEXT_MUTED, va="center", ha="left")
+    ax.text(0.40, 11.94, "Published by .github/workflows/benchmarks.yml  ·  6 of 14 Studio libraries run without Roblox runtime APIs  ·  Ion (v0.2 b4c7cbd) unmodified", fontfamily=SANS, fontsize=7.8, color=TEXT_MUTED, va="center", ha="left")
     ax.text(14.00, 11.94, f"Satset {ver}", fontfamily=MONO, fontsize=7.8, fontweight="bold", color=TEXT_PRI, va="center", ha="right")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
