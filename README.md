@@ -28,19 +28,31 @@ Studio and headless CPU benchmarks run separately so CI can refresh CPU numbers 
 
 ## Studio Benchmarks
 
-Fourteen libraries run across 600 frames and 200 events per frame (120,000 events per row) in three clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox `v1.11.0` (`1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox and `1.50x` for Warp on the published run).
+14 libraries run across 600 frames and 200 events per frame (120,000 events per row) in 3 clean-VM passes each for Moving and Static. Public limits are lifted, vector precision matches where supported, opt-in delta modes are enabled across rivals, and all 13 networking libraries report measured buffer sizes. On Moving bandwidth, Satset (`1.01x`) ties BlinkBlox (`v1.11.0 2d6e77e`, `1.00x`, `ReliableDelta = "Auto"`). On Static, Satset ranks first overall (`1.03x` vs `1.06x` for BlinkBlox `v1.11.0 2d6e77e` and `1.50x` for Warp `v1.1.0-pre8 fb28e9a` on the published run).
 
-![Satset Studio Benchmarks](docs/assets/benchmarks-studio.png)
+![Satset Packet Benchmark (Studio)](docs/assets/benchmarks-studio.png)
 
 Full tables live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Studio captures are in [moving-benchmark.json](benchmarks/moving-benchmark.json), [static-benchmark.json](benchmarks/static-benchmark.json), and [studio-spreads.json](benchmarks/studio-spreads.json).
 
 ## Headless CPU Benchmarks
 
-The six libraries that run without Roblox runtime APIs (`Satset`, `BlinkBlox`, `NetRay-Compile`, `Ion v0.2`, `Blink`, and `Courier`) execute in [benchmarks/cpu/benchmark.py](benchmarks/cpu/benchmark.py) under Luau `0.751 --codegen -O2` with split `fire`/`flush`/`decode` timings and `zstd -1`/`zstd -3` wire sizes. GitHub Actions publishes the chart and JSON to the `assets` branch on each push to `main`.
+The 6 libraries that run without Roblox runtime APIs (`Satset`, `BlinkBlox (v1.11.0 2d6e77e)`, `NetRay-Compile (v0.2.1 667f068)`, `Ion (v0.2 b4c7cbd)`, `Blink (v0.18.9 86b04ef)`, and `Courier (v0.3.2 9d266f0)`) execute in [benchmarks/cpu/benchmark.py](benchmarks/cpu/benchmark.py) under Luau `0.751 --codegen -O2` with split `fire`/`flush`/`decode` timings and `zstd -1`/`zstd -3` wire sizes. GitHub Actions publishes the chart and JSON to the `assets` branch on each push to `main`.
 
-![Satset Headless CPU Benchmarks](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmarks.png)
+![Satset Packet Benchmark (Headless)](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmarks.png)
 
 Raw CI output is in [cpu-benchmark.json](https://raw.githubusercontent.com/rbx-collective/satset/assets/cpu-benchmark.json).
+
+## Channel State Sync Benchmarks
+
+9 tools run server-to-client state sync across 3 600-frame workloads (`Entities100`, `Entities300`, `Entities300Sparse`) in 3 clean-VM Studio passes (`bad = 0` and `finalBad = 0` on all 81 cells). `Satset Reliable` (`resyncInterval = 5`) leads all 3 Studio workloads at `17.10`, `30.85`, and `9.48` Kbps p50 with `8.2` to `12.5` B/update server GC+, ahead of `Lync (v4.0.3 4cd65a8)` (`38.01`, `101.66`, `13.41` Kbps), `Satset Unreliable` (`38.90`, `119.85`, `15.32` Kbps), `VirtualNet (v0.1.2 4e7d72b)` (`49.47`, `136.20`, `18.52` Kbps), and `Replecs (v0.4.0-rc.5 8ff0a47) + Jecs (v1.0.15 c1c8e69)` (`58.21`, `167.03`, `24.10` Kbps).
+
+![Satset Channel Benchmark (Studio)](docs/assets/benchmarks-channel-studio.png)
+
+6 of those tools also run headless in [benchmarks/channel/benchmark.py](benchmarks/channel/benchmark.py) under Luau `0.751 --codegen -O2` (`0.259 ms` total p50 for `Satset Reliable` vs `0.551 ms` for `Lync (v4.0.3 4cd65a8)` and `1.170 ms` for `Replecs (v0.4.0-rc.5 8ff0a47) + Jecs (v1.0.15 c1c8e69)`).
+
+![Satset Channel Benchmark (Headless)](https://raw.githubusercontent.com/rbx-collective/satset/assets/channel-cpu-benchmarks.png)
+
+Full tables, trade-offs, and lifted limits live in [Benchmarks.md](benchmarks/Benchmarks.md). Raw Channel data is in [channel-studio-benchmark.json](benchmarks/channel/channel-studio-benchmark.json) and [channel-cpu-benchmark.json](https://raw.githubusercontent.com/rbx-collective/satset/assets/channel-cpu-benchmark.json).
 
 # Documentation
 
