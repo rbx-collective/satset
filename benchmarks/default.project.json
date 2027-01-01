@@ -29,7 +29,16 @@
 				},
 				"GroupSmokeControl": {
 					"$className": "RemoteEvent"
+				},
+				"ChannelControl": {
+					"$className": "RemoteEvent"
+				},
+				"ChannelSync": {
+					"$className": "RemoteFunction"
 				}
+			},
+			"ReplicaShared": {
+				"$path": "src/shared/channel/vendor/replica/ReplicaShared"
 			},
 			"references": {
 				"$className": "Folder",

@@ -1,4 +1,6 @@
 -- Satset benchmark control. This is not a public Satset mode.
+-- Use "packet" for the Packet matrix, "channel" for the S->C Channel state sync matrix.
+local benchmarkSuite = "packet"
 local activeMode = "default"
 -- Two-client correctness check for Satset Groups. This skips the benchmark matrix
 local groupSmokeTest = false
@@ -59,7 +61,28 @@ local batching = {
 	maxPacketsPerFrame = 0,
 }
 
+local channelTargetFrames = 600
+local channelWarmupFrames = 10
+local channelValidateAll = true
+local selectedChannelWorkloads = {
+	Entities100 = true,
+	Entities300 = true,
+	Entities300Sparse = true,
+}
+local selectedChannelTools = {
+	satset_reliable = true,
+	satset_unreliable = true,
+	lync_set = true,
+	replecs_jecs = true,
+	virtualnet = true,
+	replica = true,
+	charm_sync = true,
+	roblox_attributes = true,
+	raw_delta = true,
+}
+
 return {
+	benchmarkSuite = benchmarkSuite,
 	activeMode = activeMode,
 	groupSmokeTest = groupSmokeTest,
 	payloadVariant = payloadVariant,
@@ -74,4 +97,9 @@ return {
 	partialCases = partialCases,
 	batching = batching,
 	expectsSingleReliableCommit = true,
+	channelTargetFrames = channelTargetFrames,
+	channelWarmupFrames = channelWarmupFrames,
+	channelValidateAll = channelValidateAll,
+	selectedChannelWorkloads = selectedChannelWorkloads,
+	selectedChannelTools = selectedChannelTools,
 }

@@ -8,6 +8,10 @@ local StarterGui = game:GetService("StarterGui")
 local Stats = game:GetService("Stats")
 
 local BenchmarkConfig = require(ReplicatedStorage.Shared.BenchmarkConfig)
+if BenchmarkConfig.benchmarkSuite == "channel" then
+	require(script.ChannelRunner).run()
+	return
+end
 local PayloadVariants = require(ReplicatedStorage.Shared.PayloadVariants)
 local Satset = require(ReplicatedStorage.references.Satset)
 local SatsetBatcher = require(ReplicatedStorage.references.Satset.Core.Batcher)
